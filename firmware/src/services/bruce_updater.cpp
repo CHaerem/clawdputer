@@ -228,10 +228,20 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     // Without this the updater_bg task can fire its own manifest fetch
     // mid-download, and mbedTLS on this hardware can't run two TLS
     // sessions in parallel (one trips the IDLE-task watchdog while the
-    // other crashes with -28928 BAD_INPUT_DATA).
-    if (!updater::beginExclusive()) {
-        g_lastError = "updater bg-check running — try again";
-        return false;
+    // other crashes with -28928 BAD_INPUT_DATA). If bg-task is already
+    // running, wait up to 30 s for it to finish before failing — bg
+    // manifest fetch is small (~2-5 s) so the wait is short.
+    {
+        uint32_t waitStart = millis();
+        while (!updater::beginExclusive()) {
+            if (millis() - waitStart > 30000) {
+                g_lastError = "updater bg-check still running after 30 s";
+                Serial.printf("[bruce_updater] %s\n", g_lastError.c_str());
+                return false;
+            }
+            Serial.println("[bruce_updater] waiting for updater bg-check…");
+            delay(500);
+        }
     }
     struct ExclusiveGuard {
         ~ExclusiveGuard() { updater::endExclusive(); }
@@ -257,41 +267,48 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     // each TLS context clean.
     char locationBuf[2048] = {0};
     {
+        // Event-based header capture — with disable_auto_redirect=true,
+        // esp_http_client doesn't populate the internal header table the
+        // way get_header expects. Catching HTTP_EVENT_ON_HEADER for
+        // every header lets us grab Location explicitly.
+        struct ProbeCtx { char* out; size_t cap; } probe = { locationBuf, sizeof(locationBuf) };
+
+        auto probeHandler = +[](esp_http_client_event_t* evt) -> esp_err_t {
+            if (evt->event_id != HTTP_EVENT_ON_HEADER) return ESP_OK;
+            auto* p = static_cast<ProbeCtx*>(evt->user_data);
+            if (!p || !evt->header_key || !evt->header_value) return ESP_OK;
+            if (strcasecmp(evt->header_key, "Location") == 0) {
+                strncpy(p->out, evt->header_value, p->cap - 1);
+            }
+            return ESP_OK;
+        };
+
         esp_http_client_config_t cfg = {};
         cfg.url                   = m.url.c_str();
         cfg.timeout_ms            = 15000;
         cfg.crt_bundle_attach     = esp_crt_bundle_attach;
         cfg.disable_auto_redirect = true;
+        cfg.event_handler         = probeHandler;
+        cfg.user_data             = &probe;
         esp_http_client_handle_t c = esp_http_client_init(&cfg);
         if (!c) {
             mbedtls_sha256_free(&shaCtx);
             tmp.close();
             SD.remove(SD_TMP_PATH);
             g_lastError = "redirect probe init failed";
-            Serial.println("[bruce_updater] probe init NULL");
             return false;
         }
-        esp_err_t oerr = esp_http_client_open(c, 0);
-        Serial.printf("[bruce_updater] probe open=%s\n", esp_err_to_name(oerr));
-        if (oerr == ESP_OK) {
-            int hlen = esp_http_client_fetch_headers(c);
-            int code = esp_http_client_get_status_code(c);
-            Serial.printf("[bruce_updater] probe headers=%d code=%d\n", hlen, code);
-            char* loc = nullptr;
-            if (code == 302 || code == 301 || code == 307) {
-                esp_err_t gerr = esp_http_client_get_header(c, "Location", &loc);
-                Serial.printf("[bruce_updater] probe get_header=%s loc=%s\n",
-                              esp_err_to_name(gerr), loc ? "<got>" : "<null>");
-                if (loc) {
-                    strncpy(locationBuf, loc, sizeof(locationBuf) - 1);
-                    Serial.printf("[bruce_updater] redirect → %.60s…\n", loc);
-                }
-            } else if (code == 200) {
-                strncpy(locationBuf, m.url.c_str(), sizeof(locationBuf) - 1);
-                Serial.println("[bruce_updater] no redirect, using original");
-            } else {
-                Serial.printf("[bruce_updater] redirect probe got %d\n", code);
-            }
+        esp_err_t perr = esp_http_client_perform(c);
+        int code = esp_http_client_get_status_code(c);
+        Serial.printf("[bruce_updater] probe perform=%s code=%d loc=%s\n",
+                      esp_err_to_name(perr), code,
+                      locationBuf[0] ? "<got>" : "<null>");
+        if (locationBuf[0] == 0 && code == 200) {
+            // No redirect — original URL is final.
+            strncpy(locationBuf, m.url.c_str(), sizeof(locationBuf) - 1);
+        }
+        if (locationBuf[0]) {
+            Serial.printf("[bruce_updater] redirect → %.60s…\n", locationBuf);
         }
         esp_http_client_cleanup(c);
     }
@@ -303,6 +320,13 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
         g_lastError = "redirect resolve failed";
         return false;
     }
+
+    // Let lwIP fully tear down the probe's socket before opening a new
+    // one to a different host. Without this we hit "Connection already
+    // in progress" (EINPROGRESS) on the next connect, which leaves the
+    // new mbedtls context in an invalid state and the first read trips
+    // -0x7100 BAD_INPUT_DATA.
+    delay(1000);
 
     DownloadCtx ctx;
     ctx.file       = &tmp;
@@ -317,7 +341,11 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     config.timeout_ms         = DOWNLOAD_TIMEOUT_MS;
     config.crt_bundle_attach  = esp_crt_bundle_attach;
     config.buffer_size        = 4096;
-    config.buffer_size_tx     = 1024;
+    // Big enough for the entire GET request line — release-assets signed
+    // URLs include a JWT token in the query string and run ~1.2 KB. A
+    // 1 KB tx buffer truncates the URL, server sees a garbled path,
+    // returns 200 OK to "something else" and then the body read fails.
+    config.buffer_size_tx     = 4096;
     config.disable_auto_redirect = true;   // already resolved, no more redirects
     config.max_redirection_count = 0;
 
