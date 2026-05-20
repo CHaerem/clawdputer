@@ -31,6 +31,7 @@
 #include <algorithm>
 
 #include "sd.h"
+#include "updater.h"
 #include "wifi.h"
 
 namespace {
@@ -223,6 +224,19 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     if (!sd::isAvailable())   { g_lastError = "SD not mounted";     return false; }
     if (!m.valid)             { g_lastError = "manifest not loaded"; return false; }
 
+    // Hold the HTTPS-exclusion flag for the duration of this download.
+    // Without this the updater_bg task can fire its own manifest fetch
+    // mid-download, and mbedTLS on this hardware can't run two TLS
+    // sessions in parallel (one trips the IDLE-task watchdog while the
+    // other crashes with -28928 BAD_INPUT_DATA).
+    if (!updater::beginExclusive()) {
+        g_lastError = "updater bg-check running — try again";
+        return false;
+    }
+    struct ExclusiveGuard {
+        ~ExclusiveGuard() { updater::endExclusive(); }
+    } _exclusiveGuard;
+
     // Open temp file. arduino-esp32 SD.open needs create=true for new
     // files; 8.3-safe filename (single dot) for FATFS without LFN.
     SD.remove(SD_TMP_PATH);
@@ -233,6 +247,63 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     mbedtls_sha256_init(&shaCtx);
     mbedtls_sha256_starts(&shaCtx, 0);
 
+    // Resolve the redirect manually in a FIRST esp_http_client pass that
+    // never reads any body — just grabs the Location header from the 302.
+    // Then download from the resolved URL in a SECOND completely fresh
+    // client. We've observed that even esp_http_client's built-in
+    // auto-redirect leaves SSL context residue that breaks body reads on
+    // this hardware (two `Certificate validated` lines, then -0x7100
+    // BAD_INPUT_DATA on first read). Separating into two clients keeps
+    // each TLS context clean.
+    char locationBuf[2048] = {0};
+    {
+        esp_http_client_config_t cfg = {};
+        cfg.url                   = m.url.c_str();
+        cfg.timeout_ms            = 15000;
+        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+        cfg.disable_auto_redirect = true;
+        esp_http_client_handle_t c = esp_http_client_init(&cfg);
+        if (!c) {
+            mbedtls_sha256_free(&shaCtx);
+            tmp.close();
+            SD.remove(SD_TMP_PATH);
+            g_lastError = "redirect probe init failed";
+            Serial.println("[bruce_updater] probe init NULL");
+            return false;
+        }
+        esp_err_t oerr = esp_http_client_open(c, 0);
+        Serial.printf("[bruce_updater] probe open=%s\n", esp_err_to_name(oerr));
+        if (oerr == ESP_OK) {
+            int hlen = esp_http_client_fetch_headers(c);
+            int code = esp_http_client_get_status_code(c);
+            Serial.printf("[bruce_updater] probe headers=%d code=%d\n", hlen, code);
+            char* loc = nullptr;
+            if (code == 302 || code == 301 || code == 307) {
+                esp_err_t gerr = esp_http_client_get_header(c, "Location", &loc);
+                Serial.printf("[bruce_updater] probe get_header=%s loc=%s\n",
+                              esp_err_to_name(gerr), loc ? "<got>" : "<null>");
+                if (loc) {
+                    strncpy(locationBuf, loc, sizeof(locationBuf) - 1);
+                    Serial.printf("[bruce_updater] redirect → %.60s…\n", loc);
+                }
+            } else if (code == 200) {
+                strncpy(locationBuf, m.url.c_str(), sizeof(locationBuf) - 1);
+                Serial.println("[bruce_updater] no redirect, using original");
+            } else {
+                Serial.printf("[bruce_updater] redirect probe got %d\n", code);
+            }
+        }
+        esp_http_client_cleanup(c);
+    }
+
+    if (locationBuf[0] == 0) {
+        mbedtls_sha256_free(&shaCtx);
+        tmp.close();
+        SD.remove(SD_TMP_PATH);
+        g_lastError = "redirect resolve failed";
+        return false;
+    }
+
     DownloadCtx ctx;
     ctx.file       = &tmp;
     ctx.sha        = &shaCtx;
@@ -240,15 +311,15 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     ctx.progress   = progress;
 
     esp_http_client_config_t config = {};
-    config.url                = m.url.c_str();
+    config.url                = locationBuf;       // resolved direct URL
     config.event_handler      = httpEventHandler;
     config.user_data          = &ctx;
     config.timeout_ms         = DOWNLOAD_TIMEOUT_MS;
     config.crt_bundle_attach  = esp_crt_bundle_attach;
-    config.buffer_size        = 4096;     // RX buffer for HTTP framing
+    config.buffer_size        = 4096;
     config.buffer_size_tx     = 1024;
-    config.disable_auto_redirect = false; // follow redirects through to the asset
-    config.max_redirection_count = 10;
+    config.disable_auto_redirect = true;   // already resolved, no more redirects
+    config.max_redirection_count = 0;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) {

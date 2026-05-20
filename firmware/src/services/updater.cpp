@@ -526,6 +526,14 @@ bool downloadAndVerifyWithRetries(WiFiClientSecure& client, const Manifest& m) {
 // canvas / BLE state from the task — that's main-thread only.
 volatile bool g_bgTaskRunning = false;
 
+// Mutual-exclusion flag — held by bruce_updater (or anyone else) while
+// they're running an HTTPS download. Blocks the bg-task from firing
+// concurrently. mbedTLS on this hardware can't run two TLS handshakes
+// in parallel cleanly; the watchdog triggers on one and the other hits
+// -28928 BAD_INPUT_DATA mid-read. Symmetric: we also won't start an
+// exclusive download if bg-task is already running.
+volatile bool g_otherDownloadActive = false;
+
 // Set by the bg task when it detects a newer release AND the user has
 // opted into auto-update. updater::tick() (main thread) picks it up and
 // calls installNow() — which is main-thread-only because it touches
@@ -572,6 +580,10 @@ void runBackgroundCheckTask(void*) {
 // mark the slot as attempted. The actual work happens on a task.
 bool runBackgroundCheck() {
     if (g_bgTaskRunning) return false;
+    if (g_otherDownloadActive) {
+        Serial.println("[updater] bg skip: another download is in progress");
+        return true;  // attempted; defer
+    }
     if (!wifi::isConnected()) return false;
 
     size_t largest = ESP.getMaxAllocHeap();
@@ -936,5 +948,13 @@ std::string latestBuiltAt()    { return g_latestBuiltAt; }
 uint32_t    lastCheckMs()      { return g_lastCheckMs; }
 uint32_t    lastCheckEpoch()   { return g_lastCheckEpoch; }
 std::string lastError()        { return g_lastError; }
+
+bool beginExclusive() {
+    if (g_bgTaskRunning || g_otherDownloadActive) return false;
+    g_otherDownloadActive = true;
+    return true;
+}
+
+void endExclusive() { g_otherDownloadActive = false; }
 
 }  // namespace updater

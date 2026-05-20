@@ -61,4 +61,14 @@ uint32_t    lastCheckMs();
 
 std::string lastError();        // "" if last check succeeded
 
+// Mutual exclusion for HTTPS — this hardware can't reliably run two
+// concurrent TLS sessions (mbedTLS heap/state collisions, watchdog
+// triggers on the parallel handshakes). bruce_updater::downloadToSd
+// calls beginExclusive() before its own HTTPS download to make sure
+// the background `updater_bg` task isn't going to fire mid-download.
+// Returns false if updater_bg is already running — caller must wait
+// or fail out. Pair with endExclusive() in all return paths.
+bool beginExclusive();
+void endExclusive();
+
 }  // namespace updater
