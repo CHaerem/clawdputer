@@ -146,6 +146,34 @@ std::string buildBody(const char* kind, const char* trigger, const Sample& lates
     return body;
 }
 
+// github::submitIssue blocks for the duration of the HTTPS exchange
+// (several seconds). Running it on the main loop froze key dispatch
+// and the UI whenever a health threshold tripped. Spawn a one-shot
+// FreeRTOS task instead so the loop stays responsive. Single-flight
+// (g_submitInFlight) to avoid piling up tasks if multiple thresholds
+// trip back-to-back.
+struct SubmitJob {
+    std::string title;
+    std::string body;
+};
+volatile bool g_submitInFlight = false;
+
+void submitIssueTask(void* arg) {
+    SubmitJob* job = static_cast<SubmitJob*>(arg);
+    Serial.printf("[health] filing issue: %s\n", job->title.c_str());
+    auto r = github::submitIssue(job->title, job->body, "auto-health");
+    if (r.ok) {
+        Serial.printf("[health] issue #%d: %s\n", r.issueNumber, r.issueUrl.c_str());
+    } else {
+        Serial.printf("[health] submit failed (%s) — queuing for recovery drain\n",
+                      r.error.c_str());
+        telemetry::enqueue(job->title, job->body);
+    }
+    delete job;
+    g_submitInFlight = false;
+    vTaskDelete(nullptr);
+}
+
 void fileIssue(const char* kind, const char* trigger, const Sample& latest) {
     if (!settings::reportEnabled()) return;
     if (!wifi::isConnected())       return;
@@ -154,14 +182,22 @@ void fileIssue(const char* kind, const char* trigger, const Sample& latest) {
     std::string title = std::string("[health] ") + kind + ": " + trigger;
     std::string body  = buildBody(kind, trigger, latest);
 
-    Serial.printf("[health] filing issue: %s\n", title.c_str());
-    auto r = github::submitIssue(title, body, "auto-health");
-    if (r.ok) {
-        Serial.printf("[health] issue #%d: %s\n", r.issueNumber, r.issueUrl.c_str());
-    } else {
-        Serial.printf("[health] submit failed (%s) — queuing for recovery drain\n",
-                      r.error.c_str());
+    if (g_submitInFlight) {
+        Serial.printf("[health] submit already in flight — queuing %s for drain\n",
+                      title.c_str());
         telemetry::enqueue(title, body);
+        return;
+    }
+
+    auto* job = new SubmitJob{std::move(title), std::move(body)};
+    g_submitInFlight = true;
+    BaseType_t rc = xTaskCreatePinnedToCore(
+        submitIssueTask, "health_submit", 8192, job, 1, nullptr, 1);
+    if (rc != pdPASS) {
+        Serial.println("[health] xTaskCreate failed — queuing for drain");
+        telemetry::enqueue(job->title, job->body);
+        delete job;
+        g_submitInFlight = false;
     }
 }
 

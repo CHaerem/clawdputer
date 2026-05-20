@@ -540,7 +540,7 @@ void onDraw() {
     if (g_state == State::Paused) {
         drawOverlayBox(COL_TEXT, "PAUSE", "press again to resume");
     } else if (g_state == State::GameOver) {
-        drawOverlayBox(COL_PIECE[4], "GAME OVER", "enter restart  tab home");
+        drawOverlayBox(COL_PIECE[4], "GAME OVER", "enter restart  hold G0 home");
     }
 
     ui::flush();

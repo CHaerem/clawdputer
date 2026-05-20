@@ -396,7 +396,7 @@ void renderPicker() {
         d.print(g_status.c_str());
     }
 
-    drawFooter(";/ pick   enter connect   tab home");
+    drawFooter(";/ pick   enter connect   hold G0 home");
     ui::flush();
 }
 
@@ -517,7 +517,7 @@ void renderTerminal() {
     d.print(in.c_str());
     if ((millis() / 500) % 2 == 0) d.print("_");
 
-    drawFooter("enter send   tab home");
+    drawFooter("enter send   hold G0 home");
     ui::flush();
 }
 

@@ -43,6 +43,8 @@
 #include <Update.h>
 #include <WiFiClientSecure.h>
 #include <esp_ota_ops.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <mbedtls/sha256.h>
 #include <time.h>
 
@@ -51,6 +53,7 @@
 
 #include "ble.h"
 #include "sd.h"
+#include "settings.h"
 #include "telemetry.h"
 #include "wifi.h"
 #include "ui/canvas.h"
@@ -73,8 +76,8 @@ constexpr const char* DEFAULT_FIRMWARE_URL =
 
 constexpr uint32_t HEALTH_CONFIRM_MS    = 30UL * 1000UL;
 constexpr int      MAX_BOOT_ATTEMPTS    = 3;
-constexpr uint32_t BG_FIRST_CHECK_MS    = 60UL * 1000UL;
-constexpr uint32_t BG_CHECK_INTERVAL_MS = 6UL * 60UL * 60UL * 1000UL;
+constexpr uint32_t BG_FIRST_CHECK_MS    = 30UL * 1000UL;
+constexpr uint32_t BG_CHECK_INTERVAL_MS = 15UL * 60UL * 1000UL;
 constexpr size_t   BG_MIN_LARGEST_BLOCK = 28UL * 1024UL;
 
 constexpr int      NET_RETRIES            = 3;
@@ -517,41 +520,21 @@ bool downloadAndVerifyWithRetries(WiFiClientSecure& client, const Manifest& m) {
 // the canvas if needed to free contiguous heap for the TLS handshake.
 // Returns true if the fetch completed (regardless of whether a new
 // version was found); false if we couldn't even attempt it.
-bool runBackgroundCheck() {
-    if (!wifi::isConnected()) return false;
+// Runs on a dedicated FreeRTOS task ("updater_bg") so the TLS handshake
+// and HTTPS GET to github.com don't block the main loop (which would
+// freeze the UI and key dispatch for several seconds). Never touches
+// canvas / BLE state from the task — that's main-thread only.
+volatile bool g_bgTaskRunning = false;
 
-    bool hadCanvas    = ui::canvasActive();
-    bool wasBlePaused = ble::isPaused();
-    bool blePeerActive = ble::isConnected(EventSource::NusLink) ||
-                         ble::isConnected(EventSource::BridgeLink);
+// Set by the bg task when it detects a newer release AND the user has
+// opted into auto-update. updater::tick() (main thread) picks it up and
+// calls installNow() — which is main-thread-only because it touches
+// canvas/BLE/SD. Without this hop the bg task would race the UI.
+volatile bool g_autoInstallRequested = false;
 
-    size_t largest = ESP.getMaxAllocHeap();
-    if (largest < BG_MIN_LARGEST_BLOCK) {
-        if (blePeerActive) {
-            Serial.printf("[updater] bg skip: largest=%u, BLE peer active\n",
-                          (unsigned)largest);
-            return false;
-        }
-        if (hadCanvas)     ui::releaseCanvas();
-        if (!wasBlePaused) ble::pause();
-        delay(50);
-        largest = ESP.getMaxAllocHeap();
-    }
-
-    auto restore = [&]() {
-        if (!wasBlePaused) ble::resume();
-        if (hadCanvas)     ui::tryAcquireCanvas();
-    };
-
-    if (largest < BG_MIN_LARGEST_BLOCK) {
-        Serial.printf("[updater] bg skip: even after pause largest=%u\n",
-                      (unsigned)largest);
-        restore();
-        return false;
-    }
-
+void runBackgroundCheckTask(void*) {
     Serial.printf("[updater] bg check: free=%u largest=%u\n",
-                  (unsigned)ESP.getFreeHeap(), (unsigned)largest);
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
     WiFiClientSecure client;
     configureClient(client);
     Manifest m;
@@ -566,6 +549,10 @@ bool runBackgroundCheck() {
             g_status = updater::Status::UpdateAvailable;
             Serial.printf("[updater] bg: update available %s -> %s\n",
                           CLAWD_BUILD_SHA, m.sha.c_str());
+            if (settings::autoUpdateEnabled()) {
+                Serial.println("[updater] bg: auto-update enabled — requesting install");
+                g_autoInstallRequested = true;
+            }
         } else {
             g_status = updater::Status::UpToDate;
             if (m.sha != CLAWD_BUILD_SHA) {
@@ -577,13 +564,168 @@ bool runBackgroundCheck() {
     } else {
         Serial.printf("[updater] bg check failed: %s\n", g_lastError.c_str());
     }
-    restore();
+    g_bgTaskRunning = false;
+    vTaskDelete(nullptr);
+}
+
+// Returns true if we kicked off (or skipped) a check, so tick() can
+// mark the slot as attempted. The actual work happens on a task.
+bool runBackgroundCheck() {
+    if (g_bgTaskRunning) return false;
+    if (!wifi::isConnected()) return false;
+
+    size_t largest = ESP.getMaxAllocHeap();
+    if (largest < BG_MIN_LARGEST_BLOCK) {
+        Serial.printf("[updater] bg skip: largest=%u < %u\n",
+                      (unsigned)largest, (unsigned)BG_MIN_LARGEST_BLOCK);
+        return true;  // attempted; reschedule on the normal interval
+    }
+
+    g_bgTaskRunning = true;
+    BaseType_t rc = xTaskCreatePinnedToCore(
+        runBackgroundCheckTask, "updater_bg", 8192, nullptr, 1, nullptr, 1);
+    if (rc != pdPASS) {
+        g_bgTaskRunning = false;
+        Serial.println("[updater] bg: xTaskCreate failed");
+        return false;
+    }
     return true;
 }
 
 }  // namespace
 
 namespace updater {
+
+// Called from main.cpp::setup() right after M5Cardputer.begin(), before
+// any heavy services start. The two-stage update flow is:
+//
+//   1. installNow() downloads the new image to ota_0, sets the
+//      pendFactCpy flag in NVS, and reboots.
+//   2. Bootloader boots ota_0 (it's PENDING_VERIFY but the bootloader
+//      only rolls that back on the *second* boot, which we never reach).
+//   3. The new clawdputer (running from ota_0) calls this function,
+//      which copies itself byte-for-byte into the factory partition,
+//      flips boot to factory, clears the flag, and reboots.
+//   4. Next boot lands in factory with the new image; ota_0 is free
+//      again for guest firmwares like Bruce.
+//
+// All UI uses drawInstall (direct LCD, no canvas) because we run before
+// canvas allocation. Errors fall through to a normal boot from ota_0;
+// the user keeps the new firmware but the next time they "Run Bruce"
+// they'll lose the update because ota_0 gets overwritten. Imperfect
+// but not bricking.
+void applyPendingFactoryUpgrade() {
+    Preferences prefs;
+    prefs.begin("updater", true);
+    bool     pending = prefs.getBool("pendFactCpy", false);
+    uint32_t imgSize = prefs.getUInt("imgSize", 0);
+    prefs.end();
+
+    if (!pending) return;
+
+    auto clearFlag = []() {
+        Preferences p;
+        p.begin("updater", false);
+        p.putBool("pendFactCpy", false);
+        p.end();
+    };
+
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    const esp_partition_t* factory = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+
+    if (!factory) { clearFlag(); return; }
+
+    // Flag was meant for the new image running in ota_0. If we're
+    // somewhere else (factory after a Bruce session that wiped ota_0,
+    // or some race condition), the flag is stale — clear it.
+    if (running == factory || !running ||
+        running->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0) {
+        Serial.println("[updater] pendFactCpy stale (not in ota_0) — clearing");
+        clearFlag();
+        return;
+    }
+
+    if (imgSize == 0 || imgSize > factory->size) {
+        Serial.printf("[updater] pendFactCpy bad imgSize=%u (factory cap %u) — clearing\n",
+                      (unsigned)imgSize, (unsigned)factory->size);
+        clearFlag();
+        return;
+    }
+
+    Serial.printf("[updater] finalizing update: copying %u bytes ota_0 → factory\n",
+                  (unsigned)imgSize);
+    drawInstall("finalizing update…", 0);
+
+    esp_ota_handle_t handle;
+    esp_err_t err = esp_ota_begin(factory, imgSize, &handle);
+    if (err != ESP_OK) {
+        Serial.printf("[updater] esp_ota_begin(factory): %s\n", esp_err_to_name(err));
+        drawInstall("factory copy: begin failed", -1);
+        delay(3000);
+        clearFlag();
+        return;
+    }
+
+    constexpr size_t COPY_CHUNK = 4096;
+    uint8_t buf[COPY_CHUNK];
+    size_t  copied  = 0;
+    int     lastPct = -1;
+
+    while (copied < imgSize) {
+        size_t n = (imgSize - copied < COPY_CHUNK) ? (imgSize - copied) : COPY_CHUNK;
+        err = esp_partition_read(running, copied, buf, n);
+        if (err != ESP_OK) {
+            esp_ota_abort(handle);
+            Serial.printf("[updater] ota_0 read @%u: %s\n",
+                          (unsigned)copied, esp_err_to_name(err));
+            drawInstall("factory copy: read failed", -1);
+            delay(3000);
+            clearFlag();
+            return;
+        }
+        err = esp_ota_write(handle, buf, n);
+        if (err != ESP_OK) {
+            esp_ota_abort(handle);
+            Serial.printf("[updater] factory write @%u: %s\n",
+                          (unsigned)copied, esp_err_to_name(err));
+            drawInstall("factory copy: write failed", -1);
+            delay(3000);
+            clearFlag();
+            return;
+        }
+        copied += n;
+        int pct = (int)((100ULL * copied) / imgSize);
+        if (pct != lastPct) {
+            drawInstall("finalizing update…", pct);
+            lastPct = pct;
+        }
+    }
+
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        Serial.printf("[updater] esp_ota_end(factory): %s\n", esp_err_to_name(err));
+        drawInstall("factory copy: commit failed", -1);
+        delay(3000);
+        clearFlag();
+        return;
+    }
+
+    err = esp_ota_set_boot_partition(factory);
+    if (err != ESP_OK) {
+        Serial.printf("[updater] set_boot(factory): %s\n", esp_err_to_name(err));
+        drawInstall("factory copy: set_boot failed", -1);
+        delay(3000);
+        clearFlag();
+        return;
+    }
+
+    clearFlag();
+    Serial.println("[updater] factory copy complete — rebooting into factory");
+    drawInstall("rebooting…", 100);
+    delay(500);
+    esp_restart();
+}
 
 void begin() {
     Preferences prefs;
@@ -654,6 +796,16 @@ void tick() {
         lastCheckAttemptMs = now;
         didFirstCheck      = true;
         runBackgroundCheck();
+    }
+
+    // Apply an auto-update request from the bg task. Must run on the main
+    // thread because installNow() releases the canvas, pauses BLE/SD, and
+    // draws the install progress UI — all of which would race the loop if
+    // invoked from the worker task.
+    if (g_autoInstallRequested && !g_bgTaskRunning) {
+        g_autoInstallRequested = false;
+        Serial.println("[updater] auto-install firing");
+        installNow();
     }
 }
 
@@ -753,7 +905,23 @@ void installNow() {
         return;
     }
 
-    Serial.println("[updater] reboot into new image");
+    // New image lives in ota_0; boot pointer was flipped by Update.end(true).
+    // After the reboot, the new clawdputer will start running from ota_0 —
+    // but factory still holds the old image. The "pending factory copy"
+    // marker tells the *new* image (in setup() via applyPendingFactoryUpgrade)
+    // to copy itself into factory and flip back, so subsequent boots land
+    // in factory again. This is the dual-boot equivalent of the standard
+    // dual-OTA pattern, adapted for our factory+ota_0 layout where ota_0
+    // doubles as the guest slot for Bruce.
+    {
+        Preferences prefs;
+        prefs.begin("updater", false);
+        prefs.putBool("pendFactCpy", true);
+        prefs.putUInt("imgSize", m.size);
+        prefs.end();
+    }
+
+    Serial.println("[updater] reboot into ota_0 (factory copy pending)");
     drawInstall("rebooting…", 100);
     delay(500);
     ESP.restart();

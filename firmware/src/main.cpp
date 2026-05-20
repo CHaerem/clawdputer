@@ -23,6 +23,7 @@
 #include "services/power.h"
 #include "services/settings.h"
 #include "services/sd.h"
+#include "services/bruce_updater.h"
 #include "services/updater.h"
 #include "services/wifi.h"
 
@@ -77,6 +78,102 @@ void goHome() {
     else if (registry::count() > 0) enter(registry::at(0));
 }
 
+// ── serial test harness ─────────────────────────────────────────────────────
+// Lets a Mac-side script drive the device over USB without anyone pressing
+// physical keys. One line of input = one command. Output lines tagged
+// `[test]` so the driver can parse them out of the normal serial log.
+//
+// Commands:
+//   home              → go to Home app
+//   app <id>          → request switch to app with that id
+//   key <token>       → inject a key into the active app's onKey
+//                        printable: any single ASCII char (eg. 'a')
+//                        named: enter, tab, back, up, down, left, right
+//   state             → print [test] state app=<id>
+//   clearcrash        → ack the crashlog flag so Report stops auto-launching
+//
+// Gated only on Serial being initialized (it is — we call Serial.begin in
+// setup before this harness ticks). The commands have no security; this
+// is a debug-only path. If the device is in the field, no Mac is plugged
+// in, so it's inert.
+
+std::string g_testCmdBuf;
+
+void testEmitState() {
+    Serial.printf("[test] state app=%s heap=%u largest=%u\n",
+                  g_active ? g_active->id : "(none)",
+                  (unsigned)ESP.getFreeHeap(),
+                  (unsigned)ESP.getMaxAllocHeap());
+}
+
+char testDecodeKeyToken(const std::string& tok) {
+    if (tok.size() == 1) return tok[0];
+    if (tok == "enter") return '\n';
+    if (tok == "tab")   return '\t';
+    if (tok == "back")  return '\b';
+    if (tok == "esc")   return key::Esc;
+    if (tok == "up")    return key::Up;
+    if (tok == "down")  return key::Down;
+    if (tok == "left")  return key::Left;
+    if (tok == "right") return key::Right;
+    return 0;
+}
+
+void processTestCommand(const std::string& line) {
+    if (line.empty()) return;
+    if (line == "home") {
+        goHome();
+        Serial.println("[test] ok home");
+        return;
+    }
+    if (line == "state") { testEmitState(); return; }
+    if (line == "clearcrash") {
+        crashlog::acknowledgePriorCrash();
+        Serial.println("[test] ok clearcrash");
+        return;
+    }
+    if (line.rfind("app ", 0) == 0) {
+        std::string id = line.substr(4);
+        const App* a = findApp(id.c_str());
+        if (!a) {
+            Serial.printf("[test] err app: no such id '%s'\n", id.c_str());
+            return;
+        }
+        g_pending = a;   // applied on the next loop iteration
+        Serial.printf("[test] ok app %s\n", id.c_str());
+        return;
+    }
+    if (line.rfind("key ", 0) == 0) {
+        std::string tok = line.substr(4);
+        char k = testDecodeKeyToken(tok);
+        if (k == 0) {
+            Serial.printf("[test] err key: bad token '%s'\n", tok.c_str());
+            return;
+        }
+        if (g_active && g_active->onKey) {
+            g_active->onKey(k);
+            Serial.printf("[test] ok key %s\n", tok.c_str());
+        } else {
+            Serial.println("[test] err key: no active app");
+        }
+        return;
+    }
+    Serial.printf("[test] err unknown '%s'\n", line.c_str());
+}
+
+void pumpTestHarness() {
+    while (Serial.available()) {
+        char ch = (char)Serial.read();
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            processTestCommand(g_testCmdBuf);
+            g_testCmdBuf.clear();
+        } else if (g_testCmdBuf.size() < 128) {
+            g_testCmdBuf.push_back(ch);
+        }
+    }
+}
+
 // Last keystate snapshot — read by the home app to render an on-screen
 // debug line. Helpful when a key combo isn't doing what we expect.
 struct LastKey {
@@ -85,9 +182,27 @@ struct LastKey {
     uint32_t    at;
 } g_lastKey;
 
+// Long-press G0 (≥1500 ms) is the universal "go home" gesture — works
+// from any clawdputer app, and from any guest firmware that's patched to
+// honor the same convention (our Bruce fork picks it up and reboots back
+// to factory). Short press is just an activity ping that keeps the
+// device awake; the active app's onKey doesn't see it. Tab used to be
+// the home shortcut but has been freed so apps can use it (chat
+// autocomplete, SSH tab-completion, etc.).
+constexpr uint32_t HOME_HOLD_MS = 1500;
+
 void dispatchSideButton() {
+    static uint32_t pressedAt = 0;
+    static bool     homeFired = false;
+
     if (M5Cardputer.BtnA.wasPressed()) {
         power::noteActivity();
+        pressedAt = millis();
+        homeFired = false;
+    }
+    if (M5Cardputer.BtnA.isPressed() && !homeFired &&
+        millis() - pressedAt >= HOME_HOLD_MS) {
+        homeFired = true;
         goHome();
     }
 }
@@ -122,11 +237,6 @@ void dispatchKeys() {
     for (char c : state.word) Serial.printf("%c", c);
     Serial.println("'");
 
-    if (state.tab) {
-        goHome();
-        return;
-    }
-
     if (!g_active || !g_active->onKey) return;
 
     // Translate ; . , / to arrow keys when either Fn is held (standard
@@ -147,6 +257,7 @@ void dispatchKeys() {
     }
     if (state.enter) g_active->onKey('\n');
     if (state.del)   g_active->onKey('\b');
+    if (state.tab)   g_active->onKey('\t');
 }
 
 }  // namespace
@@ -199,6 +310,13 @@ void setup() {
     delay(200);
     Serial.println();
     Serial.println("[clawdputer] boot");
+
+    // Stage 2 of the dual-boot self-update. If installNow() flipped boot to
+    // ota_0 in a previous session, this finalizes by copying ota_0 → factory
+    // and rebooting into factory. No-op when there's no pending upgrade, so
+    // safe to call on every boot. Runs before any other service so the heap
+    // is uncontested and the screen is the only thing initialised.
+    updater::applyPendingFactoryUpgrade();
     Serial.printf("[clawdputer] %u app(s) registered\n", (unsigned)registry::count());
     Serial0.println("[clawdputer] boot");
     Serial0.printf("[clawdputer] %u app(s) registered\n", (unsigned)registry::count());
@@ -215,6 +333,7 @@ void setup() {
     audio::begin();
     imu::begin();
     updater::begin();
+    bruce_updater::begin();
     identity::begin();
     // ble::begin() is deferred — applyServices() will reinit on first SVC_BLE
     // app entry. Saves ~90 KB of heap during boot so the canvas alloc can
@@ -240,6 +359,7 @@ void setup() {
 
 void loop() {
     M5Cardputer.update();
+    pumpTestHarness();
     ota::tick();
     updater::tick();
     crashlog::tick();

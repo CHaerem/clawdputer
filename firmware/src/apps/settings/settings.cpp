@@ -184,6 +184,13 @@ void actToggleReport() {
     toast(v ? "crash reports: on" : "crash reports: off");
 }
 
+void actToggleAutoUpdate() {
+    bool v = !settings::autoUpdateEnabled();
+    settings::setAutoUpdateEnabled(v);
+    toast(v ? "auto-update: on (will flash on detect)"
+            : "auto-update: off");
+}
+
 void actReportIssue() {
     const App* a = registry::find("report");
     if (a) clawd_request_app(a);
@@ -325,6 +332,9 @@ void rebuild() {
         }
 
         g_items.push_back(act("check & install →", actInstallUpdate));
+        g_items.push_back(tog("auto-install",
+            settings::autoUpdateEnabled() ? std::string("on") : std::string("off"),
+            actToggleAutoUpdate));
         g_items.push_back(act("probe TLS (serial) →", actProbeTls));
     }
 
@@ -536,7 +546,7 @@ void render() {
     d.drawFastHLine(0, footer_y, SCREEN_W, 0x2945);
     d.setTextColor(0x8C71);
     d.setCursor(4, footer_y + 3);
-    d.print(";/  move   enter invoke   tab home");
+    d.print(";/  move   enter invoke   hold G0 home");
 
     ui::flush();
 }
@@ -593,6 +603,7 @@ void onTick() {
         fp ^= (uint32_t)settings::petEnabled()        << 3;
         fp ^= (uint32_t)settings::shakeEnabled()      << 4;
         fp ^= (uint32_t)settings::reportEnabled()     << 5;
+        fp ^= (uint32_t)settings::autoUpdateEnabled() << 6;
         if (fp != lastFingerprint) {
             lastFingerprint = fp;
             rebuild();

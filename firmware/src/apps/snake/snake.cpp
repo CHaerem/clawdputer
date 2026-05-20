@@ -386,7 +386,7 @@ void drawGameOver() {
     d.setTextSize(1);
     d.setTextColor(COL_TEXT);
     d.setCursor(bx + 8, by + 26);
-    d.print("enter restart  tab home");
+    d.print("enter restart  hold G0 home");
 }
 
 void drawRemap() {

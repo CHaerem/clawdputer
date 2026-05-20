@@ -22,6 +22,15 @@ enum class Status {
 // something to show before the first network check completes.
 void begin();
 
+// Stage 2 of the dual-boot self-update flow. installNow() writes the new
+// image into ota_0 and flips boot; on next boot we land here (running
+// from ota_0) and copy the image back into the factory partition so the
+// next reboot lands in factory again. Call early in setup() right after
+// the display init, before BLE/WiFi/etc. so we have a clean UI but no
+// heap pressure. No-op when the pendFactCpy NVS flag isn't set, so safe
+// to call unconditionally on every boot.
+void applyPendingFactoryUpgrade();
+
 // Should be called from the main loop. Throttles network checks internally —
 // cheap when nothing is due. No-op until WiFi is up. Also confirms a freshly
 // flashed image as healthy once the device has been running stably for a

@@ -124,7 +124,7 @@ void renderTypeSelect() {
         y += 18;
     }
 
-    drawFooter(";/  move   enter pick   tab home");
+    drawFooter(";/  move   enter pick   hold G0 home");
     ui::flush();
 }
 
@@ -147,7 +147,7 @@ void renderTitleEntry() {
     d.setTextColor(0x8C71);
     d.print("device info auto-attached");
 
-    drawFooter("enter next   bksp delete   tab home");
+    drawFooter("enter next   bksp delete   hold G0 home");
     ui::flush();
 }
 
@@ -185,7 +185,7 @@ void renderConfirm() {
     d.setTextColor(0x8C71);
     d.print("(falls back to queue if offline)");
 
-    drawFooter("enter submit   bksp back   tab home");
+    drawFooter("enter submit   bksp back   hold G0 home");
     ui::flush();
 }
 
@@ -212,7 +212,7 @@ void renderSubmitting() {
         d.setCursor(6, 76);
         d.setTextColor(0x8C71);
         d.print("tab: back home");
-        drawFooter("tab home");
+        drawFooter("hold G0 home");
     } else {
         renderHeader("queued for recovery");
         d.setCursor(6, 60);

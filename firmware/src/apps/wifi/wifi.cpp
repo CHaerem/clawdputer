@@ -82,8 +82,8 @@ void renderIdle() {
     }
 
     drawFooter(!wifi::isConnected() && !wifi::ssid().empty()
-                   ? "enter scan   r retry   tab home"
-                   : "enter scan   tab home");
+                   ? "enter scan   r retry   hold G0 home"
+                   : "enter scan   hold G0 home");
     ui::flush();
 }
 
@@ -111,7 +111,7 @@ void renderList() {
         d.setTextColor(0xF800);
         d.setCursor(6, 50);
         d.print("no networks found");
-        drawFooter("enter rescan   tab home");
+        drawFooter("enter rescan   hold G0 home");
         ui::flush();
         return;
     }
@@ -157,7 +157,7 @@ void renderList() {
         y += rowH;
     }
 
-    drawFooter(";/  move   enter connect   tab home");
+    drawFooter(";/  move   enter connect   hold G0 home");
     ui::flush();
 }
 
@@ -186,7 +186,7 @@ void renderPassword() {
         d.print("(open network — leave blank)");
     }
 
-    drawFooter("enter connect   bksp delete   tab home");
+    drawFooter("enter connect   bksp delete   hold G0 home");
     ui::flush();
 }
 
@@ -227,7 +227,7 @@ void renderConnected() {
     d.setTextColor(0xFFFF);
     d.print(wifi::ip().c_str());
 
-    drawFooter("tab home");
+    drawFooter("hold G0 home");
     ui::flush();
 }
 
@@ -244,7 +244,7 @@ void renderFailed() {
     d.setTextColor(0xFFFF);
     d.print(g_status.c_str());
 
-    drawFooter("enter retry password   tab home");
+    drawFooter("enter retry password   hold G0 home");
     ui::flush();
 }
 
@@ -322,9 +322,12 @@ void onKey(char ch) {
                 if (ch == '\n') startScan();
                 break;
             }
-            if (ch == key::Up) {
+            // The app sets keysAsArrows=false so the password stage can
+            // accept ;./, as text. In the list stage we still want raw
+            // ;/. to scroll (matching the rest of the launcher UX).
+            if (ch == key::Up || ch == ';') {
                 g_selected = (g_selected - 1 + count) % count;
-            } else if (ch == key::Down) {
+            } else if (ch == key::Down || ch == '.') {
                 g_selected = (g_selected + 1) % count;
             } else if (ch == '\n') {
                 auto r = wifi::scanNetwork(g_selected);

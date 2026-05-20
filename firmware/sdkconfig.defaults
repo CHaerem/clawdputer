@@ -2,9 +2,17 @@
 # framework = arduino, espidf. Lets a github.com TLS handshake fit in
 # the ~31 KB largest free block we have after a full boot, instead of
 # requiring the ~36 KB the default 16 KB I/O buffers want.
+#
+# IN must be at least 16 KB for large-body downloads from
+# release-assets.githubusercontent.com — they ship TLS records up to
+# the 16 KB spec max, and a smaller buffer causes mbedTLS to fail
+# mid-stream (we hit SSL -28928 BAD_INPUT_DATA after a few seconds of
+# reading, because the SSL context's record buffer can't hold the
+# server's response chunks). DYNAMIC_BUFFER means we only allocate this
+# size when needed.
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN=y
-CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=4096
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
 CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
 
 # Required by esp32-arduino — default IDF is 100 Hz, Arduino assumes 1000.
@@ -14,12 +22,29 @@ CONFIG_FREERTOS_HZ=1000
 # Without this, the link fails with "undefined reference to app_main".
 CONFIG_AUTOSTART_ARDUINO=y
 
-# Flash + partition table to match the m5stack-stamps3 board (8MB, dual OTA).
+# Flash + partition table — dual-firmware layout. clawdputer in factory,
+# guest firmwares (Bruce, etc.) loaded into ota_0 from SD on demand.
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="default_8MB.csv"
-CONFIG_PARTITION_TABLE_FILENAME="default_8MB.csv"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_dualboot.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions_dualboot.csv"
+
+# Arduino loop task stack. Default 8 KB is tight for
+# bruce_updater::downloadToSd which stacks WiFiClientSecure + HTTPClient +
+# mbedTLS streaming + SHA-256 + SD write in one call chain — crashes with
+# LoadProhibited mid-stream because the stream pointer ends up overlapping
+# corrupted stack memory after a TLS read error. 16 KB gives margin and
+# costs ~8 KB heap permanently (small price).
+CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+
+# Image rollback — required for the auto-return-from-guest behavior.
+# When clawdputer flips boot to ota_0 (e.g., to launch Bruce), the
+# bootloader marks the new image PENDING_VERIFY on first boot. Bruce
+# never calls esp_ota_mark_app_valid_cancel_rollback, so on the next
+# reset the bootloader marks ota_0 as ABORTED and falls back to factory
+# — landing the user back in clawdputer with no manual intervention.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # Bluetooth — controller only. NimBLE-Arduino library brings its own host;
 # IDF's NimBLE host stays OFF to avoid duplicate ble_hs_* symbols at link.

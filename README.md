@@ -36,8 +36,13 @@ and one `REGISTER_APP(...)` call.
 | Buddy    | Claude Desktop companion — session counts, tokens, approve/deny prompts; `u` → Usage |
 | Chat     | Type prompts on the Cardputer; bridge spawns `claude --print` and streams text back |
 | SSH      | WiFi SSH client with Ed25519 key auth, sealed-secrets host presets, ad-hoc add + NVS save |
-| Game Boy | GB emulator — browse and launch `.gb` ROMs from microSD; E/S/A/D + K/L + 1/2 controls |
+| Snake    | Classic snake — tilt the device (IMU) or type with `;./,` to steer |
+| Tetris   | Stack falling tetrominoes; `,`/`/` move, `;` rotate, `.` soft-drop |
+| Bruce    | Reboots into pr3y/Bruce pentest firmware via SD (`/bruce.bin`). Power-cycle to come back |
 | Settings | Sections: Device info (sysinfo), Battery graph, Identity, Network, Preferences, Updates, System |
+
+Hidden apps (reached from Settings or context, not the home grid): WiFi
+setup, Sysinfo, Battery graph, Usage, Report-a-problem.
 
 ## Repo layout
 
@@ -136,15 +141,84 @@ survive across OTA updates.
 
 ### GitOps — push to main, devices update themselves
 
-Every push touching `firmware/**` triggers `.github/workflows/firmware.yml`
-which builds `firmware.bin` + `version.txt` and uploads them to the
-`latest` GitHub release. On-device, `services/updater` polls every 5
-minutes (or on demand via Settings → "check for updates") and self-flashes
-when the SHA differs.
+Every push touching `firmware/**` triggers `.github/workflows/firmware.yml`,
+which builds `firmware.bin` and uploads it alongside a declarative
+`manifest.json` (`sha`, `date`, `size`, `sha256`, `url`, `notes`) to the
+`latest` GitHub release. On-device, a background FreeRTOS task in
+`services/updater` polls the manifest 30 s after boot, then every 15
+min. When it sees a newer SHA, the statusbar shows a yellow ↑.
+
+The full HTTPS handshake + download streams `firmware.bin` straight into
+the inactive OTA partition while computing SHA-256 inline, then
+verifies the hash against the manifest **before** flipping the boot
+partition pointer — a corrupted download can never brick the device.
+
+By default the flash is gated on a user tap: **Settings → UPDATES →
+check & install →**. Flip **auto-install** in the same section to let
+the bg check apply new releases the moment it sees them (closes the
+GitOps reconciliation loop end-to-end; expect one reboot per release).
 
 **Rollback safety:** the new partition is marked "pending" in NVS before
-flashing. If three consecutive boots fail to confirm health within 30s,
+flashing. If three consecutive boots fail to confirm health within 30 s,
 `updater::begin()` points the bootloader back at the previous slot.
+
+## Dual-firmware boot (clawdputer + Bruce)
+
+The device dual-boots clawdputer alongside [pr3y/Bruce](https://github.com/pr3y/Bruce),
+the pentest sweis-army-knife firmware for ESP32 devices. clawdputer is
+always-default (lives in factory) and Bruce loads on demand from microSD
+into the ota_0 slot. A power-cycle from inside Bruce automatically
+rolls back to clawdputer — no manual return path needed.
+
+**One-time setup** (after the first USB-flash of the dual-boot
+clawdputer build):
+
+```bash
+# 1. Get our Bruce fork (linked against clawdputer's partition layout).
+#    Currently a local-only fork; replace the path with a public URL once
+#    we push it.
+git clone <bruce-fork-url> ~/Privat/Bruce
+cd ~/Privat/Bruce && pio run -e m5stack-cardputer
+# Result: .pio/build/m5stack-cardputer/firmware.bin
+
+# 2. Copy the Bruce image to the Cardputer's microSD as /bruce.bin.
+#    Format the card FAT32 if it isn't already.
+cp .pio/build/m5stack-cardputer/firmware.bin /Volumes/CARDPUTER/bruce.bin
+
+# 3. Insert SD, boot clawdputer normally.
+```
+
+**Daily use:**
+- clawdputer Home → tap the **Bruce** tile → "Boot Bruce? size: 4.8 MB"
+  → Enter → ~15-30 s flash write → Bruce runs from ota_0.
+- To return: power-cycle the device, **or** hold the side button (G0)
+  for ≥1.5 s from anywhere in Bruce — our fork patches Bruce's input
+  handler so the same gesture used everywhere in clawdputer also
+  returns from Bruce.
+
+**Updating each side:**
+- clawdputer: as before — push to `main`, device auto-pulls. Two-step
+  reboot under the hood (install image → ota_0 → reboot → image copies
+  itself into factory → reboot) but the user just sees "finalizing
+  update…".
+- Bruce: rebuild from the fork, copy new `bruce.bin` to SD over USB.
+  Manual; no auto-update for the guest firmware.
+
+**Partition layout** (`firmware/partitions_dualboot.csv`):
+
+| Partition | Offset    | Size     | Holds                       |
+|-----------|-----------|----------|------------------------------|
+| nvs       | 0x9000    | 20 KB    | Settings, WiFi, BLE bonds   |
+| otadata   | 0xE000    | 8 KB     | Boot pointer                |
+| factory   | 0x10000   | 2.5 MB   | clawdputer                  |
+| ota_0     | 0x290000  | 5 MB     | Bruce / guest slot          |
+| littlefs  | 0x790000  | 384 KB   | Shared filesystem           |
+| coredump  | 0x7F0000  | 64 KB    | Crash dumps                 |
+
+The 384 KB LittleFS is shared between firmwares; both store data on
+microSD when they need persistence. Bruce's heavier features
+(WebUI assets, karma portal templates) won't fit but core
+functionality (WiFi/BLE/IR scanning, mifare, etc.) works fine.
 
 ## Sealed secrets
 
@@ -176,12 +250,12 @@ Working end to end:
   to the GitHub `latest` release
 - SSH key auth against Mac, sealed + saved + ad-hoc host management
 - WiFi scan/connect from device
-- OTA + GitOps + app-level rollback
+- OTA + GitOps + app-level rollback (with opt-in auto-install)
 - **Declarative service lifecycle** — apps declare `SVC_BLE`/`SVC_WIFI`
   needs; framework starts/stops radios on app switch (saves power, eliminates
   BLE interrupt interference in apps that don't need it)
 - Backbuffer-rendered UI, no flicker, side-button (G0) shortcut to home
-- C++17 firmware; flash 46.5% used, RAM 22.0%
+- C++17 firmware; flash 56.9% used, RAM 23.8%
 
 Known limitations (next things to tackle):
 

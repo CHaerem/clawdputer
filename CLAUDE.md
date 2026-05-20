@@ -84,11 +84,13 @@ MCP / repo access.
 
 **Key input contract:**
 - Printable ASCII (`0x20`–`0x7E`) arrives via `onKey(char)`.
-- `'\n'` for Enter, `'\b'` for Backspace.
+- `'\n'` for Enter, `'\b'` for Backspace, `'\t'` for Tab.
 - Fn-modified arrow keys are translated to `key::Up/Down/Left/Right`
   (see `core/key.h`).
-- Tab is reserved — it always returns to the home launcher and never
-  reaches an app's `onKey`.
+- **Home gesture:** holding the G0 side button for ≥1500 ms calls
+  `goHome()`. Short G0 press is just a wake/activity ping and does not
+  reach the app. Tab is no longer reserved — apps see it as `'\t'` and
+  may use it (chat autocomplete, SSH tab-completion, etc.).
 
 **A new shared service:**
 1. Create `firmware/src/services/<name>.{h,cpp}`.
@@ -152,28 +154,68 @@ flashing firmware and running the bridge against the actual device.
 5. Flash, then run bridge. Watch logs in
    `~/Library/Logs/clawd-bridge/` if running as a launchd agent.
 
+## Dual-firmware boot (clawdputer + Bruce)
+
+The device uses a custom partition layout (`firmware/partitions_dualboot.csv`)
+to dual-boot clawdputer alongside pr3y/Bruce on the same 8 MB flash:
+
+```
+factory   0x10000  2.5 MB   clawdputer (always boots by default)
+ota_0     0x290000 5 MB     guest slot — Bruce or other firmwares
+                            loaded from SD on demand
+```
+
+The **Bruce home tile** (`apps/bruce/bruce.cpp`) is the user-facing
+launcher: tap it → it streams `/bruce.bin` from microSD into ota_0 via
+`esp_ota_*`, flips boot to ota_0, restarts. Bruce runs from ota_0 in
+`ESP_OTA_IMG_PENDING_VERIFY` state and **never calls**
+`esp_ota_mark_app_valid_cancel_rollback` (confirmed by grepping our
+Bruce fork). On any reboot — power cycle, long-press G0 inside Bruce
+(which our fork patches to call `esp_ota_set_boot_partition(factory) +
+esp_restart`), or guest's own restart menu — the bootloader's rollback
+logic falls back to factory. User lands back in clawdputer with no
+manual intervention. This requires
+`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` in `sdkconfig.defaults`.
+
+Bruce is rebuilt against our partition table (a local fork at
+`~/Privat/Bruce`, not pushed yet). The only meaningful changes vs.
+upstream are:
+1. `boards/m5stack-cardputer/m5stack-cardputer.ini` uses
+   `partitions_dualboot.csv` instead of `custom_8Mb.csv` so the app
+   links to ota_0 at 0x290000.
+2. `boards/m5stack-cardputer/interface.cpp` has a small patch at the
+   top of `InputHandler()` detecting G0-held-≥1500ms and calling
+   `esp_ota_set_boot_partition(factory) + esp_restart()`.
+
+When rebasing the fork against upstream Bruce, search for `[clawd]`
+comments to find both patches.
+
 ## GitOps self-update
 
 Every push to `main` that touches `firmware/**` runs
 `.github/workflows/firmware.yml`, which builds and publishes
-`firmware.bin` + `version.txt` to the `latest` GitHub release.
+`firmware.bin` (linked to factory at 0x10000) plus the manifest JSON to
+the `latest` GitHub release.
 
 On device, `services/updater.cpp`:
-- fetches `version.txt` + `firmware.bin` live from normal boot (see
-  "Live OTA" below). User-triggered from Settings → "check & install →".
-- runs a background FreeRTOS task (`updater_bg`) that polls `version.txt`
-  60 s after boot, then every 6 h. When a newer SHA is published, status
-  flips to `UpdateAvailable` and the statusbar shows a yellow ↑ — no
-  flash happens until the user taps "check & install →".
-  Caveat: the bg check is heap-gated (skips if largest free block < 28 KB,
-  matching mbedTLS handshake needs). On this hardware that gate is rarely
-  open in normal-boot steady-state — the indicator is mostly decorative
-  in practice. The manual "check & install →" path always works because
-  `installNow()` pauses BLE + canvas first.
+- fetches `manifest.json` + `firmware.bin` live from normal boot. User-
+  triggered from Settings → "check & install →", or optionally
+  automatic via the "auto-install" toggle (off by default).
+- spawns a background FreeRTOS task (`updater_bg`, kicked off from
+  `updater::tick()`) that polls the release manifest 30 s after boot,
+  then every 15 min. When a newer SHA is published, status flips to
+  `UpdateAvailable` and the statusbar shows a yellow ↑. The TLS
+  handshake + HTTPS GET runs on the task, so the main loop (key
+  dispatch, draw) stays responsive throughout. The task does **not**
+  touch canvas / BLE state — those are main-thread only; the spawn is
+  heap-gated instead (skip if largest free block < 28 KB). The manual
+  "check & install →" path runs on the main thread and pauses BLE +
+  releases the canvas first to free contiguous heap for the download.
 - compares the SHA against `CLAWD_BUILD_SHA` (set by
   `firmware/scripts/embed_version.py` from `git rev-parse --short HEAD`)
-- streams `firmware.bin` into the inactive OTA partition via HTTPUpdate
-  when newer
+- streams `firmware.bin` into the ota_0 partition (the only OTA-style
+  slot in our layout) when newer, then triggers the two-stage finalize
+  described below.
 
 **TLS works from normal boot.** This codebase builds Arduino as an
 ESP-IDF component (`framework = arduino, espidf`) so we can rebuild
@@ -192,29 +234,51 @@ the NimBLE-Arduino library instead), and `MBEDTLS_KEY_EXCHANGE_PSK=y`
 offline fallback for `report.cpp` when a live submit fails — it gets
 drained on the next successful direct submit, not by the recovery boot.
 
-**Live OTA from normal boot.** `updater::installNow()` runs HTTPUpdate
-in place: pauses BLE + releases the canvas + pauses SD to free
-contiguous heap, fetches the manifest, streams `firmware.bin` via
-stock `WiFiClientSecure` + HTTPUpdate, and reboots into the new image
-on success (single reboot via `rebootOnUpdate(true)`). On failure the
-UI is restored and the caller returns — no forced reboot. Status and
-last error are persisted to NVS for the Settings UI.
+**Two-stage live OTA** (required by our factory + ota_0 layout, since
+clawdputer can't write its own running partition):
 
-A previous incarnation of OTA used a two-reboot "recovery" dance to
-get an unfragmented heap for the github.com TLS handshake. The
-IDF-component build with `MBEDTLS_DYNAMIC_BUFFER` removed the need;
-the recovery scaffolding (`runRecovery()`, `isRecoveryBoot()`, the
-early branch in `main.cpp::setup()`, the NVS `recovery` flag) was
-deleted in Phase 6. If live OTA fails on hardware, USB reflash is the
-fallback.
+```
+Stage 1 — installNow() runs from factory:
+  pause BLE + release canvas + pause SD
+  fetch manifest.json
+  stream firmware.bin → ota_0 (Update.write / esp_ota_*)
+  verify SHA-256 against manifest
+  set NVS pendFactCpy=true, imgSize=N
+  esp_restart()
+  ↓
+  bootloader sees ota_0 valid, boots ota_0 (PENDING_VERIFY)
+  ↓
+Stage 2 — applyPendingFactoryUpgrade() runs from ota_0 (early in setup):
+  read pendFactCpy from NVS
+  esp_ota_begin(factory, imgSize)
+  loop: esp_partition_read(ota_0) → esp_ota_write(factory)
+  esp_ota_end + esp_ota_set_boot_partition(factory)
+  clear pendFactCpy
+  esp_restart()
+  ↓
+  bootloader sees factory as target, boots factory (the new image)
+  ota_0 is left in whatever state it had; next "Run Bruce" overwrites
+```
 
-**Rollback** is app-level (ESP-IDF's built-in rollback is not enabled
-because it requires a framework rebuild):
-1. Before flashing, `pending=true` and `boots=0` written to NVS.
-2. After reboot, `updater::begin()` increments `boots` if `pending` is
-   still set.
-3. If `boots > 3` we call `esp_ota_set_boot_partition()` on the
-   previous slot and reset — restoring the last-known-good firmware.
+Total time ~20-40 s for two reboots + ~2 MB copy. Visible UI through
+both stages via `drawInstall()` (direct LCD, no canvas). Failure at any
+point in Stage 2 falls through to normal boot from ota_0 — the user
+keeps the new firmware running but loses it next time Bruce is
+launched, since ota_0 gets overwritten then. Not bricking.
+
+If Stage 1 fails (TLS, SHA mismatch, write error), Update.abort()
+leaves ota_0 invalid and the boot pointer stays at factory. User keeps
+the old version. `updater.cpp::installNow::fail()` handles the UI
+restore.
+
+**Rollback** is app-level (ESP-IDF's built-in OTA rollback handles
+stage 2 only; factory has no PENDING_VERIFY state):
+1. Before Stage 1, `pending=true` and `boots=0` written to NVS.
+2. After Stage 2 reboot, `updater::begin()` increments `boots` if
+   `pending` is still set.
+3. If `boots > 3` we call `esp_ota_set_boot_partition()` on ota_0
+   (the previous-good slot in our old dual-OTA model — note this is
+   imperfect in dual-boot layout since ota_0 doubles as guest slot).
 4. `updater::tick()` clears `pending` 30 seconds into a healthy run.
 
 **Credentials survive updates.** `services/wifi.cpp` reads SSID/password

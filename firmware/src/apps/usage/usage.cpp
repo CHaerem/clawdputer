@@ -126,7 +126,7 @@ void renderIdle() {
         d.setCursor(6, ui::statusbar::HEIGHT + 44);
         d.print(g_status.c_str());
     }
-    drawFooter("enter load   tab home");
+    drawFooter("enter load   hold G0 home");
     ui::flush();
 }
 
@@ -181,7 +181,7 @@ void renderLoaded() {
         drawRow(y, "cache", buf);
     }
 
-    drawFooter("enter refresh   tab home");
+    drawFooter("enter refresh   hold G0 home");
     ui::flush();
 }
 
@@ -196,7 +196,7 @@ void renderError() {
     d.setTextColor(0xFFFF);
     d.setCursor(6, ui::statusbar::HEIGHT + 22);
     d.print(g_status.c_str());
-    drawFooter("enter retry   tab home");
+    drawFooter("enter retry   hold G0 home");
     ui::flush();
 }
 
