@@ -118,8 +118,11 @@ struct Manifest {
 bool isRealUpgrade(const std::string& latestSha, const std::string& latestDate) {
     if (latestSha == CLAWD_BUILD_SHA) return false;
     std::string deviceDate = CLAWD_BUILD_DATE;
+    // Only refuse on a strict-downgrade (manifest dated *before* device).
+    // Same-date-different-sha is still an upgrade — multiple commits land
+    // the same day, and CLAWD_BUILD_DATE only carries YYYY-MM-DD.
     if (!deviceDate.empty() && !latestDate.empty()) {
-        return latestDate > deviceDate;
+        return latestDate >= deviceDate;
     }
     return true;
 }
