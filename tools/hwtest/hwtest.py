@@ -217,7 +217,8 @@ def test_bruce_manifest(d: Device) -> None:
         for line in d.log:
             if not manifest_sha:
                 m = rx_manifest.search(line)
-                if m: manifest_sha = m.group(1)
+                if m:
+                    manifest_sha = m.group(1)
             if not entered and rx_entered.search(line):
                 entered = True
     if not entered:
