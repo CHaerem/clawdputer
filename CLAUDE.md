@@ -200,17 +200,40 @@ differs from `bruce_installed_sha`, and `y` from inside the tile marks
 the new sha as installed after the user refreshes the card.
 
 The download path that used to live in `bruce_updater::downloadToSd`
-was ripped out after a long debug session: large-body HTTPS reads from
-`release-assets.githubusercontent.com` reliably trip mbedtls `-0x7100`
-BAD_INPUT_DATA on this build, regardless of HTTP library
-(arduino-esp32 HTTPClient OR esp_http_client), redirect strategy
-(manual two-stage OR auto), WiFi power-save state, TLS version (1.2
-or 1.3), or buffer sizes. Only short-body fetches via `getString`
-(the manifest) survive — that's the one path we still rely on. Same
-issue almost certainly affects clawdputer's own self-update through
-`updater::installNow`; the manifest fetch works but the firmware.bin
-download likely doesn't. We haven't verified end-to-end since the
-flash budget for a full update test is high.
+was ripped out after a long debug session. Confirmed dead-end —
+large-body HTTPS reads from `release-assets.githubusercontent.com`
+reliably trip mbedtls `-0x7100` BAD_INPUT_DATA on this build. **Don't
+re-litigate** unless you're upgrading the underlying mbedtls/ESP-IDF;
+the following have all been independently verified to fail
+identically:
+
+- arduino-esp32 HTTPClient + readBytes loop / writeToStream / event
+  handler
+- esp_http_client + custom event handler
+- **esp_https_ota** (Espressif's purpose-built OTA library — failing
+  here is the strongest signal that the bug is below the HTTP layer)
+- Manual two-stage redirect probe vs. auto-follow (both strategies)
+- TLS 1.2 only / TLS 1.2+1.3
+- `CONFIG_MBEDTLS_DYNAMIC_BUFFER=y` AND `=n`
+- `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` 4 KB / 16 KB
+- WiFi power-save ON / OFF
+- Cert validation via bundle / `setInsecure()`
+- Buffer_size_tx 1 KB / 4 KB
+
+Only short-body fetches via `getString` (manifest.json, ~300 bytes)
+survive — that's the one path we still rely on. The bug is somewhere
+in the mbedtls 2.x shipped with ESP-IDF 4.4.7 interacting with the
+specific TLS stack on `release-assets.githubusercontent.com`. Likely
+fixes: ESP-IDF 5.x upgrade (mbedtls 3.x) OR host firmware blobs on a
+non-CDN endpoint (e.g. the clawd-bridge daemon over LAN, or a plain
+HTTP/raw github URL pattern).
+
+Same issue almost certainly affects clawdputer's own self-update
+through `updater::installNow` — the manifest fetch works but the
+firmware.bin download will fail the same way. Currently undocumented
+in the user-facing flow because we haven't run end-to-end; treat
+self-update as "manifest detection only, manual reflash via
+`pio run -t upload`" until proven otherwise.
 
 ## GitOps self-update
 
