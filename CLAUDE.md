@@ -25,7 +25,7 @@ firmware/                       ESP32 firmware (PlatformIO)
   src/services/                 ble, wifi, ota — shared between apps
   src/apps/<name>/<name>.cpp    one directory per app, REGISTER_APP() inside
   src/wifi_secrets.h            gitignored; SSID/password for OTA
-  platformio.ini                envs: cardputer (USB) and cardputer-ota
+  platformio.ini                envs: cardputer (USB, IDF5), cardputer-ota (WiFi), cardputer-idf4 (rollback)
 host/                           Mac-side bridge daemon (Swift)
   Sources/clawd-bridge/         CoreBluetooth central + claude CLI runner
   install/                      launchd plist installer
@@ -106,24 +106,36 @@ MCP / repo access.
 
 ## Build, flash, run
 
+The `cardputer` env now builds with **ESP-IDF 5.x via pioarduino**.
+pioarduino requires Python 3.10-3.13, so on a host with newer system
+python you need a venv. There's an existing one at `/tmp/pio-py313`
+plus a dedicated core dir at `/tmp/pio-idf5-core` (kept separate from
+the default `~/.platformio` so the IDF4 fallback env doesn't get
+contaminated with IDF5 toolchains).
+
 ```bash
-# Firmware
+# Firmware — IDF5 (default)
 cd firmware
-pio run -e cardputer                 # build USB env only
-pio run -e cardputer -t upload       # flash via USB
-pio run -e cardputer-ota -t upload   # flash via WiFi (needs wifi_secrets.h)
-pio device monitor                   # serial console at 115200
+PLATFORMIO_CORE_DIR=/tmp/pio-idf5-core /tmp/pio-py313/bin/pio run -e cardputer
+PLATFORMIO_CORE_DIR=/tmp/pio-idf5-core /tmp/pio-py313/bin/pio run -e cardputer -t upload
+PLATFORMIO_CORE_DIR=/tmp/pio-idf5-core /tmp/pio-py313/bin/pio run -e cardputer-ota -t upload   # WiFi, needs wifi_secrets.h
+pio device monitor                                                                              # serial @ 115200 — system pio is fine
+
+# Firmware — IDF4 rollback fallback (system pio + default core)
+cd firmware
+pio run -e cardputer-idf4                # builds, lacks live Bruce install
+pio run -e cardputer-idf4 -t upload
 
 # Bridge
 cd host
 swift build
-.build/debug/clawd-bridge            # foreground, with stdin REPL
-host/install/install.sh              # install as launchd agent
+.build/debug/clawd-bridge                # foreground, with stdin REPL
+host/install/install.sh                  # install as launchd agent
 host/install/uninstall.sh
 ```
 
-`pio run` without `-e` builds both envs; the OTA one will fail without
-WiFi creds, which is fine and expected.
+CI uses Python 3.11 + system PlatformIO and lets pip resolve the
+pioarduino platform on demand — no venv needed there.
 
 There is no automated test suite. End-to-end verification means
 flashing firmware and running the bridge against the actual device.
@@ -199,41 +211,16 @@ recipe. The Bruce tile shows "update available" when the manifest sha
 differs from `bruce_installed_sha`, and `y` from inside the tile marks
 the new sha as installed after the user refreshes the card.
 
-The download path that used to live in `bruce_updater::downloadToSd`
-was ripped out after a long debug session. Confirmed dead-end —
-large-body HTTPS reads from `release-assets.githubusercontent.com`
-reliably trip mbedtls `-0x7100` BAD_INPUT_DATA on this build. **Don't
-re-litigate** unless you're upgrading the underlying mbedtls/ESP-IDF;
-the following have all been independently verified to fail
-identically:
-
-- arduino-esp32 HTTPClient + readBytes loop / writeToStream / event
-  handler
-- esp_http_client + custom event handler
-- **esp_https_ota** (Espressif's purpose-built OTA library — failing
-  here is the strongest signal that the bug is below the HTTP layer)
-- Manual two-stage redirect probe vs. auto-follow (both strategies)
-- TLS 1.2 only / TLS 1.2+1.3
-- `CONFIG_MBEDTLS_DYNAMIC_BUFFER=y` AND `=n`
-- `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN` 4 KB / 16 KB
-- WiFi power-save ON / OFF
-- Cert validation via bundle / `setInsecure()`
-- Buffer_size_tx 1 KB / 4 KB
-
-Only short-body fetches via `getString` (manifest.json, ~300 bytes)
-survive — that's the one path we still rely on. The bug is somewhere
-in the mbedtls 2.x shipped with ESP-IDF 4.4.7 interacting with the
-specific TLS stack on `release-assets.githubusercontent.com`. Likely
-fixes: ESP-IDF 5.x upgrade (mbedtls 3.x) OR host firmware blobs on a
-non-CDN endpoint (e.g. the clawd-bridge daemon over LAN, or a plain
-HTTP/raw github URL pattern).
-
-Same issue almost certainly affects clawdputer's own self-update
-through `updater::installNow` — the manifest fetch works but the
-firmware.bin download will fail the same way. Currently undocumented
-in the user-facing flow because we haven't run end-to-end; treat
-self-update as "manifest detection only, manual reflash via
-`pio run -t upload`" until proven otherwise.
+Bruce installs now happen live via `bruce_updater::installToOta0`
+on the IDF5 build — `esp_https_ota` streams `firmware.bin` directly
+into ota_0 with cert validation, single connection, no manual SD
+copy. The earlier `-0x7100 BAD_INPUT_DATA` dead-end on
+`release-assets.githubusercontent.com` was an IDF 4.4 / mbedtls 2.x
+problem; mbedtls 3.x (ESP-IDF 5.x) handles the redirect chain
+cleanly. See the PHASE A commit for the proof — a 4.18 MB download
+completed in a single connection on the first IDF5 boot. The
+`cardputer-idf4` fallback env is preserved but cannot install Bruce
+live; if you're on it, SD-copy is the only path.
 
 ## GitOps self-update
 
@@ -262,18 +249,38 @@ On device, `services/updater.cpp`:
   slot in our layout) when newer, then triggers the two-stage finalize
   described below.
 
-**TLS works from normal boot.** This codebase builds Arduino as an
-ESP-IDF component (`framework = arduino, espidf`) so we can rebuild
-mbedTLS from source with `CONFIG_MBEDTLS_DYNAMIC_BUFFER=y` plus tuned
-content-len caps (`CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=4096`,
-`CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048`). With those, the github.com
-handshake fits in the fragmented heap of a fully-booted firmware. So
-`services/github.cpp` (used by `health.cpp` and the report app) and
-LibSSH (used by `apps/ssh`) talk HTTPS/TLS live from normal boot
-without ceremony. See `firmware/sdkconfig.defaults` for the full set of
-required flags — `AUTOSTART_ARDUINO=y`, `BT_NIMBLE_ENABLED=n` (we use
-the NimBLE-Arduino library instead), and `MBEDTLS_KEY_EXCHANGE_PSK=y`
-(else `ssl_client.cpp` fails to link) are non-obvious gotchas.
+**TLS works from normal boot.** ESP-IDF 5.x ships mbedtls 3.x, which
+handles the github.com → release-assets.githubusercontent.com
+redirect chain cleanly in our fragmented post-boot heap. No
+mbedtls-side tuning needed — arduino-esp32 v3.x's prebuilt mbedtls
+3.x is what we use directly.
+
+The IDF5 HTTPS path (in `updater.cpp` and `bruce_updater.cpp`) goes
+through **`esp_http_client` directly** with
+`crt_bundle_attach = esp_crt_bundle_attach`. We don't use
+arduino-esp32's `HTTPClient` + `WiFiClientSecure::setCACertBundle` —
+that wires the bundle through `attach_ssl_certificate_bundle` and
+the `bundle_attach_cb` ends up NULL at connect time on bg-task
+flows. `esp_http_client` with `crt_bundle_attach` is the v3.x
+pattern that actually validates against the IDF cert bundle.
+
+**SSH is disabled in the IDF5 build.** LibSSH-ESP32 4.x touches
+`mbedtls_md_context_t::md_info` which mbedtls 3.x made opaque, so
+`apps/ssh/ssh.cpp` and `services/identity.cpp`'s `generate()` are
+`#ifdef CLAWD_IDF5_BUILD`-guarded out. Re-enabling requires either
+upstream LibSSH-ESP32 catching up to mbedtls 3.x or our own port.
+Track separately. Sealed PAT (used by `services/github.cpp` and
+`apps/report`) only needs `mbedtls/sha256` + `mbedtls/gcm` which
+work fine on 3.x — verified by the `sealed_pat` test harness
+command.
+
+The `cardputer-idf4` fallback env still builds with `framework =
+arduino, espidf` and rebuilds mbedTLS from source with
+`CONFIG_MBEDTLS_DYNAMIC_BUFFER=y` plus tuned content-len caps. See
+`firmware/sdkconfig.defaults` if you're on that env — gotchas:
+`AUTOSTART_ARDUINO=y`, `BT_NIMBLE_ENABLED=n` (we use NimBLE-Arduino
+instead), and `MBEDTLS_KEY_EXCHANGE_PSK=y` (else `ssl_client.cpp`
+fails to link).
 
 `services/telemetry.cpp` (single NVS slot, last-wins) survives as an
 offline fallback for `report.cpp` when a live submit fails — it gets

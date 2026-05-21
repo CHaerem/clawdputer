@@ -6,8 +6,14 @@
 # PlatformIO IDF-component build: regenerated from sdkconfig.defaults each build
 firmware/sdkconfig.cardputer
 firmware/sdkconfig.cardputer-wokwi
+firmware/sdkconfig.cardputer-idf4
+firmware/sdkconfig.cardputer-idf5
+# pioarduino IDF5 build leaves this behind in the project dir
+firmware/dependencies.lock
 # Auto-generated src/CMakeLists.txt (PIO writes this if missing)
 firmware/src/CMakeLists.txt
+# Python bytecode from hwtest harness
+tools/hwtest/__pycache__/
 # Local serial-read helper
 .read_serial.py
 
