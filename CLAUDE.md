@@ -177,18 +177,40 @@ logic falls back to factory. User lands back in clawdputer with no
 manual intervention. This requires
 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` in `sdkconfig.defaults`.
 
-Bruce is rebuilt against our partition table (a local fork at
-`~/Privat/Bruce`, not pushed yet). The only meaningful changes vs.
-upstream are:
-1. `boards/m5stack-cardputer/m5stack-cardputer.ini` uses
-   `partitions_dualboot.csv` instead of `custom_8Mb.csv` so the app
-   links to ota_0 at 0x290000.
-2. `boards/m5stack-cardputer/interface.cpp` has a small patch at the
-   top of `InputHandler()` detecting G0-held-≥1500ms and calling
-   `esp_ota_set_boot_partition(factory) + esp_restart()`.
+Bruce is rebuilt against our partition table on the fork at
+`https://github.com/CHaerem/Bruce`. Three changes vs. upstream:
+1. `partitions_dualboot.csv` — same CSV as ours.
+2. `boards/m5stack-cardputer/m5stack-cardputer.ini` points at it.
+3. `boards/m5stack-cardputer/interface.cpp` — `InputHandler` detects
+   G0-held-≥1500ms and calls `esp_ota_set_boot_partition(factory) +
+   esp_restart()`.
 
-When rebasing the fork against upstream Bruce, search for `[clawd]`
-comments to find both patches.
+CI workflow `.github/workflows/release.yml` in the fork builds the
+Cardputer env on every push to main and publishes `firmware.bin` +
+`manifest.json` to the `latest` release tag. When rebasing the fork
+against upstream Bruce, search for `[clawd]` comments to find the
+patches.
+
+**Bruce install is manual on-device.** `services/bruce_updater` fetches
+the manifest from the fork's release and tracks the SHA the user told
+it is on SD (NVS namespace `bruce`, key `sha`). The actual `bruce.bin`
+is copied via USB card reader — see the README for the curl-and-cp
+recipe. The Bruce tile shows "update available" when the manifest sha
+differs from `bruce_installed_sha`, and `y` from inside the tile marks
+the new sha as installed after the user refreshes the card.
+
+The download path that used to live in `bruce_updater::downloadToSd`
+was ripped out after a long debug session: large-body HTTPS reads from
+`release-assets.githubusercontent.com` reliably trip mbedtls `-0x7100`
+BAD_INPUT_DATA on this build, regardless of HTTP library
+(arduino-esp32 HTTPClient OR esp_http_client), redirect strategy
+(manual two-stage OR auto), WiFi power-save state, TLS version (1.2
+or 1.3), or buffer sizes. Only short-body fetches via `getString`
+(the manifest) survive — that's the one path we still rely on. Same
+issue almost certainly affects clawdputer's own self-update through
+`updater::installNow`; the manifest fetch works but the firmware.bin
+download likely doesn't. We haven't verified end-to-end since the
+flash budget for a full update test is high.
 
 ## GitOps self-update
 
