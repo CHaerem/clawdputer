@@ -170,39 +170,52 @@ always-default (lives in factory) and Bruce loads on demand from microSD
 into the ota_0 slot. A power-cycle from inside Bruce automatically
 rolls back to clawdputer — no manual return path needed.
 
-**One-time setup** (after the first USB-flash of the dual-boot
-clawdputer build):
+**One-time setup** (download a Bruce build, copy to microSD):
 
 ```bash
-# 1. Get our Bruce fork (linked against clawdputer's partition layout).
-#    Currently a local-only fork; replace the path with a public URL once
-#    we push it.
-git clone <bruce-fork-url> ~/Privat/Bruce
-cd ~/Privat/Bruce && pio run -e m5stack-cardputer
-# Result: .pio/build/m5stack-cardputer/firmware.bin
+# Download the latest Bruce build from our fork's GitHub release.
+curl -L -o bruce.bin \
+  https://github.com/CHaerem/Bruce/releases/latest/download/firmware.bin
 
-# 2. Copy the Bruce image to the Cardputer's microSD as /bruce.bin.
-#    Format the card FAT32 if it isn't already.
-cp .pio/build/m5stack-cardputer/firmware.bin /Volumes/CARDPUTER/bruce.bin
+# Or build from source against clawdputer's partition layout:
+git clone https://github.com/CHaerem/Bruce.git
+cd Bruce
+pio run -e m5stack-cardputer
+cp .pio/build/m5stack-cardputer/firmware.bin bruce.bin
 
-# 3. Insert SD, boot clawdputer normally.
+# Either way: copy bruce.bin to the SD card root via USB card reader.
+cp bruce.bin /Volumes/<your-SD-volume>/bruce.bin
 ```
 
-**Daily use:**
-- clawdputer Home → tap the **Bruce** tile → "Boot Bruce? size: 4.8 MB"
-  → Enter → ~15-30 s flash write → Bruce runs from ota_0.
-- To return: power-cycle the device, **or** hold the side button (G0)
-  for ≥1.5 s from anywhere in Bruce — our fork patches Bruce's input
-  handler so the same gesture used everywhere in clawdputer also
-  returns from Bruce.
+Then insert the SD card and open the **Bruce** tile on clawdputer
+Home. On first visit it will say "Bruce not installed, latest:
+<sha>" — press **y** to confirm you've copied the matching build,
+and the tile flips to "Bruce <sha> ready". From there:
 
-**Updating each side:**
-- clawdputer: as before — push to `main`, device auto-pulls. Two-step
-  reboot under the hood (install image → ota_0 → reboot → image copies
-  itself into factory → reboot) but the user just sees "finalizing
-  update…".
-- Bruce: rebuild from the fork, copy new `bruce.bin` to SD over USB.
-  Manual; no auto-update for the guest firmware.
+**Daily use:**
+- Bruce tile → Enter → ~15-30 s flash write → Bruce runs from ota_0.
+- To return: power-cycle, or hold side button (G0) ≥1.5 s.
+
+**Update detection (automatic) + install (manual):**
+
+clawdputer fetches a manifest from the Bruce fork's `latest` release
+when you open the tile and compares against the sha you last
+confirmed installed (stored in NVS). When CI publishes a newer build,
+the tile shows "Bruce update available: abc1234 → def5678" and tells
+you to refresh the SD card.
+
+Why manual: the binary itself (4 MB+) goes through GitHub's signed
+release-asset CDN, which trips an mbedtls bug in our build on every
+large-body HTTPS read. The manifest is small enough to slip through
+the one path that works. We may revisit if the underlying bug is
+fixed upstream; for now, the card-reader copy is the price of
+in-device update visibility.
+
+**clawdputer's own self-update:**
+Same code path as Bruce download under the hood, so it likely hits
+the same mbedtls issue against the asset CDN. Treat self-update as
+"manifest detection works, manual reflash via `pio run -t upload`
+or web flasher" until the TLS dead-end is resolved.
 
 **Partition layout** (`firmware/partitions_dualboot.csv`):
 
