@@ -187,9 +187,50 @@ def test_bruce_cycle(d: Device) -> None:
     raise AssertionError(f"bruce-cycle: FAIL — {outcome}")
 
 
+def test_bruce_manifest(d: Device) -> None:
+    """Verify Bruce tile fetches manifest and reaches a known stage.
+
+    We don't drive Enter past the manifest check because the actual
+    SD→ota_0 load reboots the device (or shows "not installed" without
+    SD content). This test just confirms the manifest fetch works
+    end-to-end on hardware, since that's the only network leg we still
+    rely on after going manual-install for the binary itself.
+    """
+    d.send("clearcrash")
+    d.expect(r"\[test\] ok clearcrash", timeout=3)
+    d.send("home")
+    d.expect(r"\[test\] ok home", timeout=3)
+    d.pump(1.0)
+
+    d.send("app bruce")
+    # Manifest fetch and "entered app" can arrive in either order — drain
+    # output for up to 25 s while watching for both. Use the full log
+    # buffer, not wait_for's new-line stream, because expect() would
+    # consume one before we got to check for the other.
+    rx_manifest = re.compile(r"\[bruce_updater\] manifest: sha=(\w+)")
+    rx_entered  = re.compile(r"entered app: bruce")
+    deadline = time.monotonic() + 25
+    manifest_sha = None
+    entered = False
+    while time.monotonic() < deadline and not (manifest_sha and entered):
+        d.pump(0.5)
+        for line in d.log:
+            if not manifest_sha:
+                m = rx_manifest.search(line)
+                if m: manifest_sha = m.group(1)
+            if not entered and rx_entered.search(line):
+                entered = True
+    if not entered:
+        raise AssertionError("Bruce app did not enter within 25 s")
+    if not manifest_sha:
+        raise AssertionError("manifest fetch did not log a sha within 25 s")
+    print(f"bruce-manifest: PASS — manifest sha={manifest_sha}")
+
+
 TESTS = {
     "smoke": test_smoke,
     "bruce-cycle": test_bruce_cycle,
+    "bruce-manifest": test_bruce_manifest,
 }
 
 
