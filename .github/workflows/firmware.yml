@@ -120,13 +120,16 @@ jobs:
 
       - name: Merge flash image for Wokwi
         working-directory: firmware/.pio/build/cardputer-wokwi
+        # pioarduino IDF5 doesn't generate ota_data_initial.bin (only the
+        # legacy IDF4 hybrid build did). Without it the otadata partition
+        # stays erased and the bootloader defaults to factory — which is
+        # exactly what we want in the simulator.
         run: |
-          python -m esptool --chip esp32s3 merge_bin \
+          python -m esptool --chip esp32s3 merge-bin \
             -o wokwi.bin \
-            --flash_mode dio --flash_size 8MB --flash_freq 80m \
+            --flash-mode dio --flash-size 8MB --flash-freq 80m \
             0x0     bootloader.bin \
             0x8000  partitions.bin \
-            0xe000  ota_data_initial.bin \
             0x10000 firmware.bin
 
       - name: Compile cardputer-keyboard custom chip
