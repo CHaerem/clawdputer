@@ -67,6 +67,13 @@ bool updateAvailable();
 using ProgressFn = void(*)(int pct, uint32_t written, uint32_t total);
 bool installToOta0(const Manifest& m, ProgressFn progress);
 
+// Diagnostic: download the firmware.bin from the manifest URL and
+// discard every byte (no OTA partition target, no SD write). Returns
+// total bytes received. Used to bisect whether mbedtls handles a full
+// 4 MB body read without hitting -0x7100 BAD_INPUT_DATA, independent
+// of OTA/SD plumbing.
+uint32_t testLargeBodyDownload(const Manifest& m, ProgressFn progress);
+
 std::string lastError();
 
 }  // namespace bruce_updater

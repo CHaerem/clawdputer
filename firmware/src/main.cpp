@@ -132,6 +132,30 @@ void processTestCommand(const std::string& line) {
         Serial.println("[test] ok clearcrash");
         return;
     }
+    if (line == "tls_largebody") {
+        // Diagnostic: full 4 MB download from manifest URL with bytes
+        // discarded — bisects whether IDF5/mbedtls 3.x fixes the
+        // -0x7100 BAD_INPUT_DATA bug independent of OTA/SD plumbing.
+        bruce_updater::Manifest m;
+        if (!bruce_updater::fetchManifest(m)) {
+            Serial.printf("[test] err tls_largebody: manifest %s\n",
+                          bruce_updater::lastError().c_str());
+            return;
+        }
+        auto progressFn = +[](int pct, uint32_t bytes, uint32_t total) {
+            Serial.printf("[test] tls_largebody progress=%d%% %u/%u\n",
+                          pct, bytes, total);
+        };
+        uint32_t got = bruce_updater::testLargeBodyDownload(m, progressFn);
+        if (got == m.size && bruce_updater::lastError().empty()) {
+            Serial.printf("[test] ok tls_largebody %u bytes verified\n", got);
+        } else {
+            Serial.printf("[test] err tls_largebody got=%u/%u err=%s\n",
+                          got, (unsigned)m.size,
+                          bruce_updater::lastError().c_str());
+        }
+        return;
+    }
     if (line == "bruce_install") {
         // Test command: trigger an actual Bruce binary download into
         // ota_0 via esp_https_ota. Only meaningful on the IDF5 build —
