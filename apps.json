@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-05-19T09:01:46+00:00",
-  "sha": "738d8b4",
+  "generated_at": "2026-05-21T06:58:33+00:00",
+  "sha": "55d74b5",
   "apps": [
     {
       "id": "battery",
@@ -11,6 +11,17 @@
         "SVC_CANVAS"
       ],
       "source": "firmware/src/apps/battery/battery.cpp"
+    },
+    {
+      "id": "bruce",
+      "name": "Bruce",
+      "description": "Pentest firmware",
+      "services": [
+        "SVC_WIFI",
+        "SVC_SD",
+        "SVC_CANVAS"
+      ],
+      "source": "firmware/src/apps/bruce/bruce.cpp"
     },
     {
       "id": "buddy",
