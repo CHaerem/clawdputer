@@ -6,6 +6,8 @@
 
 #include <Arduino.h>
 #include <M5Cardputer.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 
 #include <string>
 
@@ -155,6 +157,25 @@ void processTestCommand(const std::string& line) {
                           got, (unsigned)m.size,
                           bruce_updater::lastError().c_str());
         }
+        return;
+    }
+    if (line == "boot_factory") {
+        // Diagnostic: flip the boot partition to factory and restart.
+        // Used when the PIO USB upload landed our image in ota_0 (so
+        // OTA flows hit PARTITION_CONFLICT) — booting factory lets the
+        // older firmware OTA the new image into ota_0 cleanly.
+        const esp_partition_t* f = esp_partition_find_first(
+            ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY,
+            nullptr);
+        if (!f) { Serial.println("[test] err boot_factory: no factory"); return; }
+        esp_err_t e = esp_ota_set_boot_partition(f);
+        if (e != ESP_OK) {
+            Serial.printf("[test] err boot_factory: %s\n", esp_err_to_name(e));
+            return;
+        }
+        Serial.println("[test] ok boot_factory — restarting in 500ms");
+        delay(500);
+        ESP.restart();
         return;
     }
     if (line == "ota_install") {

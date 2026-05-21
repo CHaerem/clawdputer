@@ -1,20 +1,22 @@
-// Bruce — guest firmware launcher tile.
+// Bruce — guest firmware launcher tile (GitOps live install).
 //
-// Bruce binaries are installed manually onto microSD (USB card reader);
-// see README. clawdputer still fetches the manifest from our fork's
-// GitHub release so the tile can surface "update available" prompts,
-// but the actual SD copy is the user's job. Once /bruce.bin is on the
-// card, tapping the tile streams it into the ota_0 partition, marks
-// PENDING_VERIFY, flips the boot pointer, and resets. ota_0 rollback
-// brings us back to clawdputer on the next reboot.
+// Pressing Enter on an "update available" state streams the latest
+// Bruce firmware.bin from the CHaerem/Bruce GitHub release directly
+// into the ota_0 partition via esp_https_ota (mbedtls 3.x handles
+// the release-assets.githubusercontent.com redirect cleanly on the
+// IDF5 build). Once written, flips the boot pointer to ota_0 and
+// restarts — Bruce comes up next.
 //
-// Manual-install rationale: see services/bruce_updater.h — TLS body
-// reads against release-assets.githubusercontent.com hit an mbedtls
-// bug on our build that we couldn't paper over from app code.
+// "Boot Bruce" (Enter on Ready) just flips the boot pointer to ota_0
+// without re-downloading. The earlier SD-card path is gone — see
+// the pre-idf5-migration tag for the previous design.
+//
+// On the cardputer-idf4 fallback env, installToOta0 is stubbed out
+// and we surface an error tile. Live install is IDF5-only because
+// it depends on mbedtls 3.x.
 
 #include <Arduino.h>
 #include <M5Cardputer.h>
-#include <SD.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 
@@ -24,7 +26,6 @@
 #include "core/app.h"
 #include "core/key.h"
 #include "services/bruce_updater.h"
-#include "services/sd.h"
 #include "services/wifi.h"
 #include "ui/canvas.h"
 #include "ui/statusbar.h"
@@ -33,21 +34,13 @@ namespace {
 
 enum class Stage : uint8_t {
     Checking,       // fetching manifest (blocking ~2-5 s)
-    Ready,          // /bruce.bin present and matches manifest sha
-    UpdateAvail,    // /bruce.bin present, manifest sha differs
-    NotInstalled,   // no /bruce.bin on SD, manifest known
-    Offline,        // /bruce.bin present, manifest fetch failed
-    Loading,        // streaming SD → ota_0
+    Ready,          // ota_0 holds bruce build matching manifest
+    UpdateAvail,    // ota_0 holds a different sha (or none) — download offered
+    Offline,        // manifest fetch failed; can still boot existing ota_0
+    Downloading,    // esp_https_ota in progress; main loop is blocked
     Success,        // brief frame before esp_restart
     Error,
 };
-
-constexpr const char* kBruceFile      = "/bruce.bin";
-constexpr size_t      kMinValidSize   = 100 * 1024;
-constexpr size_t      kChunkBytes     = 4 * 1024;
-constexpr size_t      kOta0Capacity   = 0x500000;
-
-uint8_t g_chunkBuf[kChunkBytes];
 
 Stage       g_stage   = Stage::Checking;
 bool        g_dirty   = true;
@@ -55,13 +48,39 @@ std::string g_error;
 
 bruce_updater::Manifest g_manifest;
 
-File        g_file;
-size_t      g_fileBytes = 0;
-size_t      g_written   = 0;
+// Progress as reported by installToOta0's ProgressFn.
+uint32_t g_dlPct       = 0;
+uint32_t g_dlBytes     = 0;
+uint32_t g_dlTotal     = 0;
 
-const esp_partition_t* g_target    = nullptr;
-esp_ota_handle_t       g_otaHandle = 0;
-bool                   g_otaInProgress = false;
+void setError(const char* msg) {
+    g_error = msg;
+    g_stage = Stage::Error;
+    g_dirty = true;
+}
+
+bool ota0Holds(const std::string& sha) {
+    if (sha.empty()) return false;
+    return bruce_updater::installedSha() == sha;
+}
+
+void resolveStageAfterCheck() {
+    if (g_manifest.valid) {
+        if (ota0Holds(g_manifest.sha)) {
+            g_stage = Stage::Ready;
+        } else {
+            g_stage = Stage::UpdateAvail;
+        }
+    } else if (!bruce_updater::installedSha().empty()) {
+        g_stage = Stage::Offline;
+    } else {
+        setError("manifest fetch failed; never installed");
+        return;
+    }
+    g_dirty = true;
+}
+
+// ── rendering ───────────────────────────────────────────────────────────────
 
 void drawFooter(const char* hint) {
     auto& d = ui::display();
@@ -71,53 +90,6 @@ void drawFooter(const char* hint) {
     d.setCursor(4, 127);
     d.print(hint);
 }
-
-void setError(const char* msg) {
-    g_error = msg;
-    g_stage = Stage::Error;
-    if (g_otaInProgress) {
-        esp_ota_abort(g_otaHandle);
-        g_otaInProgress = false;
-    }
-    if (g_file) g_file.close();
-    g_dirty = true;
-}
-
-bool sdHasBruceFile(size_t& outSize) {
-    outSize = 0;
-    if (!sd::isAvailable()) return false;
-    File f = SD.open(kBruceFile, "r");
-    if (!f) return false;
-    outSize = f.size();
-    f.close();
-    return outSize >= kMinValidSize && outSize <= kOta0Capacity;
-}
-
-void resolveStageAfterCheck() {
-    size_t sz = 0;
-    bool hasFile = sdHasBruceFile(sz);
-    g_fileBytes = sz;
-
-    if (g_manifest.valid) {
-        if (!hasFile) {
-            g_stage = Stage::NotInstalled;
-        } else if (g_manifest.sha != bruce_updater::installedSha()) {
-            g_stage = Stage::UpdateAvail;
-        } else {
-            g_stage = Stage::Ready;
-        }
-    } else {
-        if (hasFile) {
-            g_stage = Stage::Offline;
-        } else {
-            setError("Bruce not installed (offline)");
-            return;
-        }
-    }
-    g_dirty = true;
-}
-
-// ── rendering ───────────────────────────────────────────────────────────────
 
 void renderChecking() {
     auto& d = ui::display();
@@ -151,7 +123,7 @@ void renderReady() {
     d.setTextColor(0x8C71);
     d.setCursor(6, ui::statusbar::HEIGHT + 40);
     d.printf("%s  •  %.2f MB", g_manifest.date.c_str(),
-             g_fileBytes / (1024.0 * 1024.0));
+             g_manifest.size / (1024.0 * 1024.0));
 
     d.setCursor(6, ui::statusbar::HEIGHT + 60);
     d.setTextColor(0x07FF);
@@ -174,45 +146,21 @@ void renderUpdateAvail() {
     d.setTextColor(0xFFFF);
     d.setCursor(6, ui::statusbar::HEIGHT + 22);
     std::string have = bruce_updater::installedSha();
-    if (have.empty()) have = "(unknown)";
+    if (have.empty()) have = "(none)";
     d.printf("%s -> %s", have.c_str(), g_manifest.sha.c_str());
 
     d.setTextColor(0x8C71);
-    d.setCursor(6, ui::statusbar::HEIGHT + 36);
-    d.print("copy new bruce.bin to SD,");
-    d.setCursor(6, ui::statusbar::HEIGHT + 46);
-    d.print("then press y to confirm");
-
-    drawFooter("enter boot cur   y mark new   hold G0 home");
-    ui::flush();
-}
-
-void renderNotInstalled() {
-    auto& d = ui::display();
-    ui::beginFrame();
-    ui::statusbar::draw();
-    d.setTextSize(1);
-
-    d.setTextColor(0xFFE0);
-    d.setCursor(6, ui::statusbar::HEIGHT + 4);
-    d.print("Bruce not installed");
-
-    d.setTextColor(0xFFFF);
-    d.setCursor(6, ui::statusbar::HEIGHT + 22);
-    d.printf("latest: %s  %.2f MB",
-             g_manifest.sha.c_str(),
+    d.setCursor(6, ui::statusbar::HEIGHT + 38);
+    d.printf("%.2f MB live download",
              g_manifest.size / (1024.0 * 1024.0));
 
-    d.setTextColor(0x8C71);
-    d.setCursor(6, ui::statusbar::HEIGHT + 40);
-    d.print("copy bruce.bin to SD root,");
-    d.setCursor(6, ui::statusbar::HEIGHT + 50);
-    d.print("press y to mark installed");
-    d.setCursor(6, ui::statusbar::HEIGHT + 62);
-    d.setTextColor(0x07FF);
-    d.print("see README for build steps");
+    if (!have.empty()) {
+        d.setCursor(6, ui::statusbar::HEIGHT + 56);
+        d.setTextColor(0x07FF);
+        d.print("b boots the existing build");
+    }
 
-    drawFooter("y mark installed   hold G0 home");
+    drawFooter("enter download   u recheck   hold G0 home");
     ui::flush();
 }
 
@@ -229,45 +177,46 @@ void renderOffline() {
     d.setTextColor(0xFFFF);
     d.setCursor(6, ui::statusbar::HEIGHT + 22);
     std::string have = bruce_updater::installedSha();
-    if (have.empty()) have = "(unknown sha)";
+    if (have.empty()) have = "(unknown)";
     d.printf("installed: %s", have.c_str());
 
     d.setTextColor(0x8C71);
     d.setCursor(6, ui::statusbar::HEIGHT + 38);
-    d.printf("size %.2f MB on SD", g_fileBytes / (1024.0 * 1024.0));
+    d.print("manifest fetch failed");
 
-    drawFooter("enter boot   u recheck   hold G0 home");
+    drawFooter("enter boot   u retry   hold G0 home");
     ui::flush();
 }
 
-void renderLoading() {
-    auto& d = ui::display();
-    ui::beginFrame();
-    ui::statusbar::draw();
+// Direct-to-LCD painter for the download progress — installToOta0
+// releases the canvas before starting, so we go straight to the
+// display API.
+void renderDownloadProgress() {
+    auto& d = M5Cardputer.Display;
+    d.fillScreen(BLACK);
+    d.setTextSize(2);
+    d.setTextColor(WHITE);
+    d.setCursor(8, 8);
+    d.print("BRUCE OTA");
     d.setTextSize(1);
+    d.setCursor(8, 36);
+    d.printf("downloading %s", g_manifest.sha.c_str());
 
-    d.setTextColor(0xFFE0);
-    d.setCursor(6, ui::statusbar::HEIGHT + 4);
-    d.print("Loading Bruce…");
+    int barX = 8, barY = 56, barW = 224, barH = 10;
+    d.drawRect(barX, barY, barW, barH, WHITE);
+    int fill = (int)((barW - 2) * g_dlPct / 100);
+    d.fillRect(barX + 1, barY + 1, fill, barH - 2, 0x07E0);
 
-    int pct = g_fileBytes > 0 ? (int)((100ULL * g_written) / g_fileBytes) : 0;
-    int barX = 6, barY = ui::statusbar::HEIGHT + 26, barW = SCREEN_W - 12, barH = 18;
-    d.drawRoundRect(barX, barY, barW, barH, 3, 0x2945);
-    int fill = (barW - 4) * pct / 100;
-    if (fill > 0) d.fillRoundRect(barX + 2, barY + 2, fill, barH - 4, 2, 0x07E0);
-
-    d.setCursor(6, barY + barH + 6);
+    d.setCursor(8, 76);
     d.setTextColor(0xFFFF);
-    d.printf("%d%%   %.2f / %.2f MB", pct,
-             g_written   / (1024.0 * 1024.0),
-             g_fileBytes / (1024.0 * 1024.0));
+    d.printf("%lu%%   %.2f / %.2f MB",
+             (unsigned long)g_dlPct,
+             g_dlBytes / (1024.0 * 1024.0),
+             g_dlTotal / (1024.0 * 1024.0));
 
-    d.setCursor(6, barY + barH + 18);
+    d.setCursor(8, 96);
     d.setTextColor(0xF800);
-    d.print("do not power off");
-
-    drawFooter("");
-    ui::flush();
+    d.print("do not unplug");
 }
 
 void renderSuccess() {
@@ -277,7 +226,7 @@ void renderSuccess() {
     d.setTextSize(1);
     d.setTextColor(0x07E0);
     d.setCursor(6, ui::statusbar::HEIGHT + 4);
-    d.print("Bruce loaded \xE2\x9C\x93");
+    d.print("Bruce booting \xE2\x9C\x93");
     d.setCursor(6, ui::statusbar::HEIGHT + 22);
     d.setTextColor(0xFFFF);
     d.print("rebooting…");
@@ -301,7 +250,7 @@ void renderError() {
 
     d.setTextColor(0x8C71);
     d.setCursor(6, ui::statusbar::HEIGHT + 50);
-    d.print("u recheck manifest");
+    d.print("u retry");
 
     drawFooter("hold G0 home");
     ui::flush();
@@ -319,131 +268,82 @@ void startCheck() {
     resolveStageAfterCheck();
 }
 
-void startLoading() {
-    if (!sd::isAvailable()) { setError("No SD card mounted"); return; }
-    g_file = SD.open(kBruceFile, "r");
-    if (!g_file) { setError("/bruce.bin not on SD"); return; }
-    g_fileBytes = g_file.size();
-    if (g_fileBytes < kMinValidSize) {
-        g_file.close();
-        setError("/bruce.bin too small");
-        return;
-    }
-    if (g_fileBytes > kOta0Capacity) {
-        g_file.close();
-        setError("/bruce.bin too big for ota_0");
-        return;
-    }
-    g_target = esp_partition_find_first(
+void bootOta0() {
+    const esp_partition_t* p = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
-    if (!g_target) {
-        g_file.close();
-        setError("ota_0 partition missing");
-        return;
-    }
-    esp_err_t err = esp_ota_begin(g_target, g_fileBytes, &g_otaHandle);
+    if (!p) { setError("ota_0 partition missing"); return; }
+    esp_err_t err = esp_ota_set_boot_partition(p);
     if (err != ESP_OK) {
-        g_file.close();
         char buf[64];
-        snprintf(buf, sizeof(buf), "esp_ota_begin: %s", esp_err_to_name(err));
+        snprintf(buf, sizeof(buf), "set_boot: %s", esp_err_to_name(err));
         setError(buf);
         return;
     }
-    g_otaInProgress = true;
-    g_written       = 0;
-    g_stage         = Stage::Loading;
-    g_dirty         = true;
+    g_stage = Stage::Success;
+    renderSuccess();
+    delay(500);
+    esp_restart();
 }
 
-void markInstalledFromManifest() {
-    if (g_manifest.valid) {
-        bruce_updater::markInstalled(g_manifest.sha);
-        // Re-evaluate stage so the UI flips from UpdateAvail/NotInstalled
-        // to Ready/Offline immediately.
-        resolveStageAfterCheck();
+void onProgress(int pct, uint32_t written, uint32_t total) {
+    g_dlPct   = (uint32_t)pct;
+    g_dlBytes = written;
+    g_dlTotal = total;
+    renderDownloadProgress();
+}
+
+void startDownload() {
+    if (!g_manifest.valid) { setError("no manifest"); return; }
+    if (!wifi::isConnected()) { setError("wifi not connected"); return; }
+    g_stage     = Stage::Downloading;
+    g_dlPct     = 0;
+    g_dlBytes   = 0;
+    g_dlTotal   = g_manifest.size;
+    renderDownloadProgress();
+    bool ok = bruce_updater::installToOta0(g_manifest, onProgress);
+    if (!ok) {
+        setError(bruce_updater::lastError().c_str());
+        return;
     }
+    bootOta0();
 }
 
 // ── lifecycle ───────────────────────────────────────────────────────────────
 
 void onEnter() {
     g_error.clear();
-    g_written = 0;
-    g_otaInProgress = false;
     startCheck();
 }
 
 void onExit() {
-    if (g_otaInProgress) {
-        esp_ota_abort(g_otaHandle);
-        g_otaInProgress = false;
-    }
-    if (g_file) g_file.close();
+    // Nothing persistent to tear down — installToOta0 is synchronous
+    // and either completes-then-reboots or returns with an error.
 }
 
 void onTick() {
-    if (g_stage != Stage::Loading) return;
-
-    size_t  remaining = g_fileBytes - g_written;
-    size_t  toRead    = std::min(kChunkBytes, remaining);
-    size_t  n         = g_file.read(g_chunkBuf, toRead);
-    if (n == 0) {
-        if (g_written < g_fileBytes) setError("SD read failed mid-stream");
-        return;
-    }
-    esp_err_t err = esp_ota_write(g_otaHandle, g_chunkBuf, n);
-    if (err != ESP_OK) {
-        char emsg[64];
-        snprintf(emsg, sizeof(emsg), "esp_ota_write: %s", esp_err_to_name(err));
-        setError(emsg);
-        return;
-    }
-    g_written += n;
-    g_dirty = true;
-
-    if (g_written >= g_fileBytes) {
-        err = esp_ota_end(g_otaHandle);
-        g_otaInProgress = false;
-        g_file.close();
-        if (err != ESP_OK) {
-            char emsg[64];
-            snprintf(emsg, sizeof(emsg), "esp_ota_end: %s", esp_err_to_name(err));
-            setError(emsg);
-            return;
-        }
-        err = esp_ota_set_boot_partition(g_target);
-        if (err != ESP_OK) {
-            char emsg[64];
-            snprintf(emsg, sizeof(emsg), "set_boot: %s", esp_err_to_name(err));
-            setError(emsg);
-            return;
-        }
-        g_stage = Stage::Success;
-        renderSuccess();
-        delay(500);
-        esp_restart();
-    }
+    // Downloads are blocking inside installToOta0 — there's nothing
+    // for us to do between frames.
 }
 
 void onKey(char ch) {
     switch (g_stage) {
         case Stage::Ready:
-            if (ch == '\n')                       startLoading();
-            else if (ch == 'u' || ch == 'U')      startCheck();
+            if (ch == '\n')                  bootOta0();
+            else if (ch == 'u' || ch == 'U') startCheck();
             break;
         case Stage::UpdateAvail:
-            if (ch == '\n')                       startLoading();   // boot current
-            else if (ch == 'y' || ch == 'Y')      markInstalledFromManifest();
-            break;
-        case Stage::NotInstalled:
-            if (ch == 'y' || ch == 'Y')           markInstalledFromManifest();
+            if (ch == '\n')                  startDownload();
+            else if (ch == 'b' || ch == 'B') {
+                if (!bruce_updater::installedSha().empty()) bootOta0();
+            }
+            else if (ch == 'u' || ch == 'U') startCheck();
             break;
         case Stage::Offline:
-            if (ch == '\n')                       startLoading();
-            else if (ch == 'u' || ch == 'U')      startCheck();
+            if (ch == '\n')                  bootOta0();
+            else if (ch == 'u' || ch == 'U') startCheck();
             break;
         case Stage::Error:
-            if (ch == 'u' || ch == 'U')           startCheck();
+            if (ch == 'u' || ch == 'U')      startCheck();
             break;
         default:
             break;
@@ -453,14 +353,13 @@ void onKey(char ch) {
 void onDraw() {
     if (!g_dirty) return;
     switch (g_stage) {
-        case Stage::Checking:     renderChecking();     break;
-        case Stage::Ready:        renderReady();        break;
-        case Stage::UpdateAvail:  renderUpdateAvail();  break;
-        case Stage::NotInstalled: renderNotInstalled(); break;
-        case Stage::Offline:      renderOffline();      break;
-        case Stage::Loading:      renderLoading();      break;
-        case Stage::Success:      renderSuccess();      break;
-        case Stage::Error:        renderError();        break;
+        case Stage::Checking:     renderChecking();    break;
+        case Stage::Ready:        renderReady();       break;
+        case Stage::UpdateAvail:  renderUpdateAvail(); break;
+        case Stage::Offline:      renderOffline();     break;
+        case Stage::Downloading:  /* painted from progress cb */ break;
+        case Stage::Success:      renderSuccess();     break;
+        case Stage::Error:        renderError();       break;
     }
     g_dirty = false;
 }
@@ -469,9 +368,7 @@ App bruce_app = {
     .id           = "bruce",
     .name         = "Bruce",
     .description  = "Pentest firmware",
-    // SVC_WIFI for the manifest fetch; SVC_SD to read the local bin;
-    // SVC_CANVAS for the UI.
-    .services     = SVC_WIFI | SVC_SD | SVC_CANVAS,
+    .services     = SVC_WIFI | SVC_CANVAS,
     .onEnter      = onEnter,
     .onExit       = onExit,
     .onTick       = onTick,
