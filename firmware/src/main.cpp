@@ -132,6 +132,31 @@ void processTestCommand(const std::string& line) {
         Serial.println("[test] ok clearcrash");
         return;
     }
+    if (line == "bruce_install") {
+        // Test command: trigger an actual Bruce binary download into
+        // ota_0 via esp_https_ota. Only meaningful on the IDF5 build —
+        // on IDF4 builds the function reports "not implemented". Used
+        // to bisect whether mbedtls 3.x fixes the large-body TLS read
+        // bug independent of any UI flow.
+        bruce_updater::Manifest m;
+        if (!bruce_updater::fetchManifest(m)) {
+            Serial.printf("[test] err bruce_install: %s\n",
+                          bruce_updater::lastError().c_str());
+            return;
+        }
+        auto progressFn = +[](int pct, uint32_t written, uint32_t total) {
+            Serial.printf("[test] bruce_install progress=%d%% %u/%u\n",
+                          pct, written, total);
+        };
+        bool ok = bruce_updater::installToOta0(m, progressFn);
+        if (ok) {
+            Serial.printf("[test] ok bruce_install sha=%s\n", m.sha.c_str());
+        } else {
+            Serial.printf("[test] err bruce_install: %s\n",
+                          bruce_updater::lastError().c_str());
+        }
+        return;
+    }
     if (line.rfind("app ", 0) == 0) {
         std::string id = line.substr(4);
         const App* a = findApp(id.c_str());

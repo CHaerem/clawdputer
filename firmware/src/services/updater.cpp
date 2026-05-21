@@ -41,6 +41,7 @@
 #include <M5Cardputer.h>
 #include <Preferences.h>
 #include <Update.h>
+#include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <esp_ota_ops.h>
 #include <freertos/FreeRTOS.h>
@@ -96,6 +97,9 @@ constexpr uint32_t INSTALL_WALL_BUDGET_MS = 5UL * 60UL * 1000UL;
 // arduino-esp32's WiFiClientSecure::setCACertBundle attaches it to the
 // mbedtls SSL context.
 extern const uint8_t kRootCABundleStart[] asm("_binary_x509_crt_bundle_start");
+#if defined(CLAWD_IDF5_BUILD)
+extern const uint8_t kRootCABundleEnd[]   asm("_binary_x509_crt_bundle_end");
+#endif
 
 struct Manifest {
     std::string sha;
@@ -228,7 +232,12 @@ void clearFlashPending() {
 // handshake/socket waits. All HTTPS in this file goes through one of
 // these.
 void configureClient(WiFiClientSecure& client) {
+#if defined(CLAWD_IDF5_BUILD)
+    client.setCACertBundle(kRootCABundleStart,
+                           (size_t)(kRootCABundleEnd - kRootCABundleStart));
+#else
     client.setCACertBundle(kRootCABundleStart);
+#endif
     client.setHandshakeTimeout(15);   // seconds
     client.setTimeout(15000);          // ms
 }

@@ -61,6 +61,12 @@ Manifest cachedManifest();
 // True iff manifest is cached AND its sha differs from installedSha().
 bool updateAvailable();
 
+// Stream Bruce firmware.bin from manifest URL directly into ota_0 via
+// esp_https_ota. Available only in IDF5 build (#ifdef CLAWD_IDF5_BUILD).
+// progress callback fires every ~200 ms.
+using ProgressFn = void(*)(int pct, uint32_t written, uint32_t total);
+bool installToOta0(const Manifest& m, ProgressFn progress);
+
 std::string lastError();
 
 }  // namespace bruce_updater

@@ -3,8 +3,14 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <esp_mac.h>
+#if !defined(CLAWD_IDF5_BUILD)
+// libssh isn't compatible with mbedtls 3.x; only the SSH-keypair path
+// uses it. Seal-key + sealed-secrets paths only need mbedtls/sha256 +
+// base64. The IDF5 experiment env stubs the SSH side so the build
+// compiles — we don't need SSH for the TLS-fix test.
 #include <libssh/libssh.h>
 #include <libssh_esp32.h>
+#endif
 #include <mbedtls/sha256.h>
 #include <mbedtls/base64.h>
 
@@ -59,6 +65,10 @@ std::string sha256Fingerprint(const std::string& openSshPub) {
 }
 
 bool generate() {
+#if defined(CLAWD_IDF5_BUILD)
+    Serial.println("[identity] SSH keygen disabled in IDF5 build");
+    return false;
+#else
     ssh_key key = nullptr;
     if (ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &key) != SSH_OK) {
         Serial.println("[identity] ssh_pki_generate failed");
@@ -94,6 +104,7 @@ bool generate() {
     prefs.end();
 
     return true;
+#endif
 }
 
 }  // namespace

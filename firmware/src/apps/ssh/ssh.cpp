@@ -13,6 +13,14 @@
 // Known-hosts handling: trust-on-first-use for now. Acceptable on a
 // trusted LAN; revisit before production.
 
+// LibSSH-ESP32 4.x doesn't compile against mbedtls 3.x (touches an
+// opaque struct member). The experimental cardputer-idf5 env excludes
+// the SSH app entirely while we're testing the TLS-fix path; this
+// guard makes the source file safe to leave in the tree.
+#if defined(CLAWD_IDF5_BUILD)
+namespace { struct _ssh_disabled_placeholder {}; }
+#else
+
 #include <Arduino.h>
 #include <M5Cardputer.h>
 #include <Preferences.h>
@@ -736,3 +744,5 @@ App ssh_app = {
 }  // namespace
 
 REGISTER_APP(ssh_app);
+
+#endif  // !CLAWD_IDF5_BUILD

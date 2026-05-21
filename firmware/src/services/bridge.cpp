@@ -39,7 +39,13 @@ void tryDiscover() {
         Serial.println("[bridge] mDNS: no clawd-bridge advertised");
         return;
     }
+    // ESPmDNS API: v2.x (IDF 4.4) has MDNS.IP(i); v3.x (IDF 5.x) renamed
+    // to MDNS.address(i). Same return value, just a name change.
+#if defined(CLAWD_IDF5_BUILD)
+    IPAddress ip = MDNS.address(0);
+#else
     IPAddress ip = MDNS.IP(0);
+#endif
     int       port = MDNS.port(0);
     Serial.printf("[bridge] discovered %s:%d via mDNS\n", ip.toString().c_str(), port);
 
