@@ -269,83 +269,12 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     mbedtls_sha256_init(&shaCtx);
     mbedtls_sha256_starts(&shaCtx, 0);
 
-    // Resolve the redirect manually in a FIRST esp_http_client pass that
-    // never reads any body — just grabs the Location header from the 302.
-    // Then download from the resolved URL in a SECOND completely fresh
-    // client. We've observed that even esp_http_client's built-in
-    // auto-redirect leaves SSL context residue that breaks body reads on
-    // this hardware (two `Certificate validated` lines, then -0x7100
-    // BAD_INPUT_DATA on first read). Separating into two clients keeps
-    // each TLS context clean.
-    // Skip manual redirect resolution — with WiFi PS off and TLS 1.3
-    // enabled, esp_http_client handles the full redirect chain
-    // (github.com → release-assets → maybe Azure blob) internally.
-    // The manual probe was confusing the second hop's parser and
-    // returning bogus status 618. Just point at the github URL and
-    // let it follow.
+    // Point esp_http_client at the github.com URL and let it follow the
+    // full redirect chain (github.com → release-assets → Azure blob).
+    // With WiFi power save off + TLS 1.3 enabled, this works cleanly.
+    // Manual two-stage redirect handling broke the second hop's status
+    // parser and gave bogus status codes.
     const char* downloadUrlPtr = m.url.c_str();
-    char locationBuf[1] = {0};   // unused; kept for compatibility below
-    if (false) {
-        // Event-based header capture — with disable_auto_redirect=true,
-        // esp_http_client doesn't populate the internal header table the
-        // way get_header expects. Catching HTTP_EVENT_ON_HEADER for
-        // every header lets us grab Location explicitly.
-        struct ProbeCtx { char* out; size_t cap; } probe = { locationBuf, sizeof(locationBuf) };
-
-        auto probeHandler = +[](esp_http_client_event_t* evt) -> esp_err_t {
-            if (evt->event_id != HTTP_EVENT_ON_HEADER) return ESP_OK;
-            auto* p = static_cast<ProbeCtx*>(evt->user_data);
-            if (!p || !evt->header_key || !evt->header_value) return ESP_OK;
-            if (strcasecmp(evt->header_key, "Location") == 0) {
-                strncpy(p->out, evt->header_value, p->cap - 1);
-            }
-            return ESP_OK;
-        };
-
-        esp_http_client_config_t cfg = {};
-        cfg.url                   = m.url.c_str();
-        cfg.timeout_ms            = 15000;
-        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-        cfg.disable_auto_redirect = true;
-        cfg.event_handler         = probeHandler;
-        cfg.user_data             = &probe;
-        esp_http_client_handle_t c = esp_http_client_init(&cfg);
-        if (!c) {
-            mbedtls_sha256_free(&shaCtx);
-            tmp.close();
-            SD.remove(SD_TMP_PATH);
-            g_lastError = "redirect probe init failed";
-            return false;
-        }
-        esp_err_t perr = esp_http_client_perform(c);
-        int code = esp_http_client_get_status_code(c);
-        Serial.printf("[bruce_updater] probe perform=%s code=%d loc=%s\n",
-                      esp_err_to_name(perr), code,
-                      locationBuf[0] ? "<got>" : "<null>");
-        if (locationBuf[0] == 0 && code == 200) {
-            // No redirect — original URL is final.
-            strncpy(locationBuf, m.url.c_str(), sizeof(locationBuf) - 1);
-        }
-        if (locationBuf[0]) {
-            Serial.printf("[bruce_updater] redirect → %.60s…\n", locationBuf);
-        }
-        esp_http_client_cleanup(c);
-    }
-
-    if (locationBuf[0] == 0) {
-        mbedtls_sha256_free(&shaCtx);
-        tmp.close();
-        SD.remove(SD_TMP_PATH);
-        g_lastError = "redirect resolve failed";
-        return false;
-    }
-
-    // Let lwIP fully tear down the probe's socket before opening a new
-    // one to a different host. Without this we hit "Connection already
-    // in progress" (EINPROGRESS) on the next connect, which leaves the
-    // new mbedtls context in an invalid state and the first read trips
-    // -0x7100 BAD_INPUT_DATA.
-    delay(1000);
 
     DownloadCtx ctx;
     ctx.file       = &tmp;
