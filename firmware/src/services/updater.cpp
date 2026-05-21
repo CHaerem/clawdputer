@@ -49,6 +49,11 @@
 #include <mbedtls/sha256.h>
 #include <time.h>
 
+#if defined(CLAWD_IDF5_BUILD)
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 
@@ -242,10 +247,109 @@ void configureClient(WiFiClientSecure& client) {
     client.setTimeout(15000);          // ms
 }
 
+#if defined(CLAWD_IDF5_BUILD)
+// Arduino-esp32 v3.x's WiFiClientSecure::setCACertBundle wires the
+// bundle through esp_crt_bundle_set + attach_ssl_certificate_bundle,
+// but the bundle_attach_cb ends up NULL at connect time in some flow
+// paths (notably bg-task). Going through esp_http_client directly with
+// crt_bundle_attach = esp_crt_bundle_attach reliably validates against
+// the IDF cert bundle. Bruce_updater proved this path works for both
+// small (manifest JSON) and full 4 MB (firmware.bin) bodies on IDF5.
+namespace idf5 {
+
+struct StringSink {
+    String body;
+    bool   overflow = false;
+    size_t cap      = 32 * 1024;   // hard cap to keep us off-the-rails
+};
+esp_err_t stringHandler(esp_http_client_event_t* evt) {
+    if (evt->event_id != HTTP_EVENT_ON_DATA) return ESP_OK;
+    auto* s = static_cast<StringSink*>(evt->user_data);
+    if (!s || s->overflow) return ESP_OK;
+    if (s->body.length() + evt->data_len > s->cap) {
+        s->overflow = true;
+        return ESP_FAIL;
+    }
+    s->body.concat((const char*)evt->data, evt->data_len);
+    return ESP_OK;
+}
+
+bool httpGetString(const char* url, String& out, int& httpCode,
+                   uint16_t timeoutMs) {
+    StringSink sink;
+    esp_http_client_config_t cfg = {};
+    cfg.url                   = url;
+    cfg.timeout_ms            = timeoutMs;
+    cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+    cfg.event_handler         = stringHandler;
+    cfg.user_data             = &sink;
+    cfg.transport_type        = HTTP_TRANSPORT_OVER_SSL;
+    cfg.buffer_size           = 4096;
+    cfg.buffer_size_tx        = 2048;
+    cfg.keep_alive_enable     = true;
+    cfg.disable_auto_redirect = false;
+    cfg.max_redirection_count = 10;
+
+    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) { httpCode = -1; return false; }
+    esp_err_t err = esp_http_client_perform(c);
+    httpCode      = esp_http_client_get_status_code(c);
+    esp_http_client_cleanup(c);
+
+    if (sink.overflow) return false;
+    if (err != ESP_OK) { httpCode = -2; return false; }
+    if (httpCode != 200) return false;
+    out = sink.body;
+    return true;
+}
+
+struct FlashSink {
+    mbedtls_sha256_context* sha       = nullptr;
+    size_t                  written   = 0;
+    size_t                  contentLen = 0;
+    int                     lastPct    = -1;
+    uint32_t                lastProgMs = 0;
+    bool                    flashErr   = false;
+    char                    errBuf[96] = {};
+};
+esp_err_t flashHandler(esp_http_client_event_t* evt) {
+    if (evt->event_id != HTTP_EVENT_ON_DATA) return ESP_OK;
+    auto* s = static_cast<FlashSink*>(evt->user_data);
+    if (!s) return ESP_FAIL;
+    if (s->flashErr) return ESP_FAIL;
+    size_t got = Update.write((uint8_t*)evt->data, evt->data_len);
+    if (got != (size_t)evt->data_len) {
+        snprintf(s->errBuf, sizeof(s->errBuf), "flash write %u/%d: %s",
+                 (unsigned)got, evt->data_len, Update.errorString());
+        s->flashErr = true;
+        return ESP_FAIL;
+    }
+    mbedtls_sha256_update(s->sha, (const unsigned char*)evt->data,
+                          evt->data_len);
+    s->written += evt->data_len;
+    if (millis() - s->lastProgMs > 200) {
+        int pct = s->contentLen > 0
+                      ? (int)((100ULL * s->written) / s->contentLen) : 0;
+        if (pct != s->lastPct) {
+            drawInstall(g_progressPhase, pct);
+            s->lastPct = pct;
+        }
+        s->lastProgMs = millis();
+    }
+    return ESP_OK;
+}
+
+}  // namespace idf5
+#endif
+
 // Drain an HTTPClient body into a String, then close. Used for small
 // responses (manifest.json, version.txt) — not for firmware.bin.
 bool httpGetString(WiFiClientSecure& client, const char* url, String& out,
                    int& httpCode, uint16_t timeoutMs) {
+#if defined(CLAWD_IDF5_BUILD)
+    (void)client;
+    return idf5::httpGetString(url, out, httpCode, timeoutMs);
+#else
     HTTPClient http;
     http.setConnectTimeout(timeoutMs);
     http.setTimeout(timeoutMs);
@@ -262,6 +366,7 @@ bool httpGetString(WiFiClientSecure& client, const char* url, String& out,
     out = http.getString();
     http.end();
     return true;
+#endif
 }
 
 bool fetchManifestJson(WiFiClientSecure& client, Manifest& out) {
@@ -355,6 +460,107 @@ bool fetchManifestWithRetries(WiFiClientSecure& client, Manifest& out) {
     return false;
 }
 
+#if defined(CLAWD_IDF5_BUILD)
+// IDF5 streaming path: esp_http_client → Update.write() + sha256 in
+// the HTTP_EVENT_ON_DATA callback. Same verify-before-commit guarantee
+// as the IDF4 path — Update.end(true) is only called after the inline
+// SHA-256 matches manifest.sha256, so a corrupted download cannot flip
+// the boot partition.
+bool downloadAndVerifyOnce_idf5(const Manifest& m) {
+    if (!Update.begin((size_t)m.size, U_FLASH)) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "Update.begin: %s", Update.errorString());
+        g_lastError = buf;
+        return false;
+    }
+    mbedtls_sha256_context shaCtx;
+    mbedtls_sha256_init(&shaCtx);
+    mbedtls_sha256_starts(&shaCtx, 0);
+
+    idf5::FlashSink sink;
+    sink.sha        = &shaCtx;
+    sink.contentLen = m.size;
+
+    esp_http_client_config_t cfg = {};
+    cfg.url                   = m.url.c_str();
+    cfg.timeout_ms            = DOWNLOAD_HTTP_TIMEOUT;
+    cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+    cfg.event_handler         = idf5::flashHandler;
+    cfg.user_data             = &sink;
+    cfg.transport_type        = HTTP_TRANSPORT_OVER_SSL;
+    cfg.buffer_size           = 4096;
+    cfg.buffer_size_tx        = 4096;
+    cfg.keep_alive_enable     = true;
+    cfg.disable_auto_redirect = false;
+    cfg.max_redirection_count = 10;
+
+    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) {
+        Update.abort();
+        mbedtls_sha256_free(&shaCtx);
+        g_lastError = "http client init";
+        return false;
+    }
+    esp_err_t err = esp_http_client_perform(c);
+    int      code = esp_http_client_get_status_code(c);
+    esp_http_client_cleanup(c);
+
+    auto fail = [&](const char* msg) {
+        Update.abort();
+        mbedtls_sha256_free(&shaCtx);
+        g_lastError = msg;
+    };
+    if (sink.flashErr)        { fail(sink.errBuf); return false; }
+    if (err != ESP_OK) {
+        char buf[80];
+        snprintf(buf, sizeof(buf), "perform: %s", esp_err_to_name(err));
+        fail(buf);
+        return false;
+    }
+    if (code != 200) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "download http %d", code);
+        fail(buf);
+        return false;
+    }
+    if (sink.written != m.size) {
+        char buf[80];
+        snprintf(buf, sizeof(buf), "truncated %u/%u",
+                 (unsigned)sink.written, (unsigned)m.size);
+        fail(buf);
+        return false;
+    }
+
+    uint8_t hash[32];
+    mbedtls_sha256_finish(&shaCtx, hash);
+    mbedtls_sha256_free(&shaCtx);
+    char hashHex[65];
+    for (int i = 0; i < 32; i++) snprintf(hashHex + i * 2, 3, "%02x", hash[i]);
+
+    if (!m.sha256.empty() && m.sha256 != hashHex) {
+        Update.abort();
+        char buf[120];
+        snprintf(buf, sizeof(buf), "sha256 mismatch (got %.8s…, want %.8s…)",
+                 hashHex, m.sha256.c_str());
+        g_lastError = buf;
+        Serial.printf("[updater] %s\n", buf);
+        return false;
+    }
+
+    g_progressPhase = "committing…";
+    drawInstall(g_progressPhase, 100);
+    if (!Update.end(true)) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "Update.end: %s", Update.errorString());
+        g_lastError = buf;
+        return false;
+    }
+    Serial.printf("[updater] flash committed: %u bytes, sha256=%.16s…\n",
+                  (unsigned)sink.written, hashHex);
+    return true;
+}
+#endif
+
 // Stream firmware into the inactive OTA partition while computing
 // SHA-256 inline. On mismatch we call Update.abort() so the boot
 // partition pointer is NOT flipped — a corrupted download cannot brick
@@ -363,6 +569,10 @@ bool fetchManifestWithRetries(WiFiClientSecure& client, Manifest& out) {
 // Returns true iff Update.end(true) has committed the new boot partition
 // and the caller can reboot.
 bool downloadAndVerifyOnce(WiFiClientSecure& client, const Manifest& m) {
+#if defined(CLAWD_IDF5_BUILD)
+    (void)client;
+    return downloadAndVerifyOnce_idf5(m);
+#else
     HTTPClient http;
     http.setConnectTimeout(DOWNLOAD_HTTP_TIMEOUT);
     http.setTimeout(DOWNLOAD_HTTP_TIMEOUT);
@@ -508,6 +718,7 @@ bool downloadAndVerifyOnce(WiFiClientSecure& client, const Manifest& m) {
     Serial.printf("[updater] flash committed: %u bytes, sha256=%.16s…\n",
                   (unsigned)written, hashHex);
     return true;
+#endif
 }
 
 bool downloadAndVerifyWithRetries(WiFiClientSecure& client, const Manifest& m) {
