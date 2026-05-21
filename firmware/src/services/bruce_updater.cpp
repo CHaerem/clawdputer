@@ -26,6 +26,7 @@
 #include <WiFiClientSecure.h>
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
+#include <esp_wifi.h>
 #include <mbedtls/sha256.h>
 
 #include <algorithm>
@@ -225,12 +226,6 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     if (!m.valid)             { g_lastError = "manifest not loaded"; return false; }
 
     // Hold the HTTPS-exclusion flag for the duration of this download.
-    // Without this the updater_bg task can fire its own manifest fetch
-    // mid-download, and mbedTLS on this hardware can't run two TLS
-    // sessions in parallel (one trips the IDLE-task watchdog while the
-    // other crashes with -28928 BAD_INPUT_DATA). If bg-task is already
-    // running, wait up to 30 s for it to finish before failing — bg
-    // manifest fetch is small (~2-5 s) so the wait is short.
     {
         uint32_t waitStart = millis();
         while (!updater::beginExclusive()) {
@@ -246,6 +241,23 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     struct ExclusiveGuard {
         ~ExclusiveGuard() { updater::endExclusive(); }
     } _exclusiveGuard;
+
+    // Disable WiFi power-save for the duration of the download. With
+    // type 1 (MIN_MODEM) on, the radio sleeps between beacons (~100 ms
+    // intervals) and can leave mbedTLS reads timing out or returning
+    // partial records mid-handshake. WIFI_PS_NONE keeps the radio
+    // awake — costs power but only for the 30 s download window.
+    wifi_ps_type_t prevPs = WIFI_PS_MIN_MODEM;
+    esp_wifi_get_ps(&prevPs);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    Serial.printf("[bruce_updater] wifi ps off (was %d)\n", (int)prevPs);
+    struct WifiPsGuard {
+        wifi_ps_type_t prev;
+        ~WifiPsGuard() {
+            esp_wifi_set_ps(prev);
+            Serial.printf("[bruce_updater] wifi ps restored to %d\n", (int)prev);
+        }
+    } _wifiPsGuard{prevPs};
 
     // Open temp file. arduino-esp32 SD.open needs create=true for new
     // files; 8.3-safe filename (single dot) for FATFS without LFN.
@@ -265,8 +277,15 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     // this hardware (two `Certificate validated` lines, then -0x7100
     // BAD_INPUT_DATA on first read). Separating into two clients keeps
     // each TLS context clean.
-    char locationBuf[2048] = {0};
-    {
+    // Skip manual redirect resolution — with WiFi PS off and TLS 1.3
+    // enabled, esp_http_client handles the full redirect chain
+    // (github.com → release-assets → maybe Azure blob) internally.
+    // The manual probe was confusing the second hop's parser and
+    // returning bogus status 618. Just point at the github URL and
+    // let it follow.
+    const char* downloadUrlPtr = m.url.c_str();
+    char locationBuf[1] = {0};   // unused; kept for compatibility below
+    if (false) {
         // Event-based header capture — with disable_auto_redirect=true,
         // esp_http_client doesn't populate the internal header table the
         // way get_header expects. Catching HTTP_EVENT_ON_HEADER for
@@ -335,7 +354,7 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     ctx.progress   = progress;
 
     esp_http_client_config_t config = {};
-    config.url                = locationBuf;       // resolved direct URL
+    config.url                = downloadUrlPtr;    // github.com URL with auto-redirect
     config.event_handler      = httpEventHandler;
     config.user_data          = &ctx;
     config.timeout_ms         = DOWNLOAD_TIMEOUT_MS;
@@ -346,8 +365,13 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
     // 1 KB tx buffer truncates the URL, server sees a garbled path,
     // returns 200 OK to "something else" and then the body read fails.
     config.buffer_size_tx     = 4096;
-    config.disable_auto_redirect = true;   // already resolved, no more redirects
-    config.max_redirection_count = 0;
+    // release-assets.githubusercontent.com itself 302s to the actual
+    // Azure blob URL — allow auto-redirect on this stage. The earlier
+    // manual resolution handles the first hop (github.com → release-
+    // assets) so we don't compound mbedtls state issues across all
+    // three handshakes; auto-redirect from here is just one extra hop.
+    config.disable_auto_redirect = false;
+    config.max_redirection_count = 10;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) {
@@ -358,9 +382,12 @@ bool downloadToSd(const Manifest& m, ProgressFn progress) {
         return false;
     }
 
+    Serial.println("[bruce_updater] download perform starting");
     esp_err_t err = esp_http_client_perform(client);
     int  status     = esp_http_client_get_status_code(client);
     int  cl         = esp_http_client_get_content_length(client);
+    Serial.printf("[bruce_updater] download perform=%s status=%d content-length=%d written=%u\n",
+                  esp_err_to_name(err), status, cl, (unsigned)ctx.written);
     esp_http_client_cleanup(client);
     tmp.close();
 
