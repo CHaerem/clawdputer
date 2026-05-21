@@ -84,7 +84,15 @@ constexpr uint32_t HEALTH_CONFIRM_MS    = 30UL * 1000UL;
 constexpr int      MAX_BOOT_ATTEMPTS    = 3;
 constexpr uint32_t BG_FIRST_CHECK_MS    = 30UL * 1000UL;
 constexpr uint32_t BG_CHECK_INTERVAL_MS = 15UL * 60UL * 1000UL;
+#if defined(CLAWD_IDF5_BUILD)
+// On IDF5 the prebuilt mbedtls 3.x carries more state, so esp_http_client's
+// TLS handshake bottoms out around 40 KB largest-free. 28 KB (the IDF4
+// threshold) lets the bg task fire and reliably fail with esp-tls
+// "Failed to open new connection".
+constexpr size_t   BG_MIN_LARGEST_BLOCK = 40UL * 1024UL;
+#else
 constexpr size_t   BG_MIN_LARGEST_BLOCK = 28UL * 1024UL;
+#endif
 
 constexpr int      NET_RETRIES            = 3;
 constexpr uint32_t NET_BACKOFF_BASE_MS    = 1000;
@@ -769,10 +777,19 @@ volatile bool g_autoInstallRequested = false;
 void runBackgroundCheckTask(void*) {
     Serial.printf("[updater] bg check: free=%u largest=%u\n",
                   (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    // Silence the BLE advertising broadcast while we're holding the radio
+    // for a TLS handshake. ESP32-S3 shares one 2.4 GHz radio between WiFi
+    // and BT; the coex scheduler is fair but TLS sockets time out faster
+    // than the handshake completes under high BT contention, surfacing as
+    // "esp-tls: Failed to open new connection". Stopping advertising is
+    // a thread-safe one-shot via NimBLE's host command queue.
+    bool wasAdvertising = !ble::isPaused();
+    if (wasAdvertising) ble::stopAdvertising();
     WiFiClientSecure client;
     configureClient(client);
     Manifest m;
     bool ok = fetchManifestWithRetries(client, m);
+    if (wasAdvertising) ble::startAdvertising();
     if (ok) {
         g_latest         = m.sha;
         g_latestBuiltAt  = m.date;

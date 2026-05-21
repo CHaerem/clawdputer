@@ -192,6 +192,14 @@ void resume() {
 
 bool isPaused() { return g_paused; }
 
+void stopAdvertising() {
+    NimBLEDevice::stopAdvertising();
+}
+
+void startAdvertising() {
+    if (!g_paused) NimBLEDevice::startAdvertising();
+}
+
 void deinit() {
     Serial.printf("[ble] deinit (heap before=%u)\n", (unsigned)ESP.getFreeHeap());
     NimBLEDevice::deinit(true);

@@ -157,6 +157,24 @@ void processTestCommand(const std::string& line) {
         }
         return;
     }
+    if (line == "ota_install") {
+        // Same flow as the Settings → check & install button, but
+        // triggered over the test harness so we capture every log
+        // line on serial without the user touching the device.
+        Serial.println("[test] ota_install: calling installNow()…");
+        updater::installNow();
+        Serial.printf("[test] ota_install done. status=%s lastError=%s\n",
+                      updater::statusText(),
+                      updater::lastError().c_str());
+        return;
+    }
+    if (line == "ota_state") {
+        Serial.printf("[test] ota_state status=%s latest=%s lastError=%s\n",
+                      updater::statusText(),
+                      updater::latestVersion().c_str(),
+                      updater::lastError().c_str());
+        return;
+    }
     if (line == "sealed_pat") {
         // Verify sealed PAT decrypts on the current firmware build. On
         // IDF5 this exercises mbedtls 3.x's AES-GCM API — the sealed

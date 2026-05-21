@@ -31,6 +31,15 @@ void pause();
 void resume();
 bool isPaused();
 
+// Thread-safe broadcast control. Unlike pause() these do NOT tear down
+// NimBLE; they just toggle the advertising broadcast via NimBLE's
+// internal host-task command queue, so calling them from a background
+// task is safe. Used by services that need to silence the radio for
+// the duration of an HTTPS handshake (WiFi/BT coexistence) without
+// dropping any active GATT connections.
+void stopAdvertising();
+void startAdvertising();
+
 // Heavy variant: fully tear down NimBLE to release ~80 KB of heap for
 // memory-hungry apps (SSH/TLS handshakes). reinit() rebuilds via begin().
 // Any existing peer connections are dropped; the peer must reconnect.
