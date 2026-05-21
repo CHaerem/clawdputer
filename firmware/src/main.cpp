@@ -23,6 +23,7 @@
 #include "services/power.h"
 #include "services/settings.h"
 #include "services/sd.h"
+#include "services/sealed.h"
 #include "services/bruce_updater.h"
 #include "services/updater.h"
 #include "services/wifi.h"
@@ -153,6 +154,20 @@ void processTestCommand(const std::string& line) {
             Serial.printf("[test] err tls_largebody got=%u/%u err=%s\n",
                           got, (unsigned)m.size,
                           bruce_updater::lastError().c_str());
+        }
+        return;
+    }
+    if (line == "sealed_pat") {
+        // Verify sealed PAT decrypts on the current firmware build. On
+        // IDF5 this exercises mbedtls 3.x's AES-GCM API — the sealed
+        // PAT is the canary for whether per-device secrets survive the
+        // framework swap.
+        std::string pat = sealed::unsealGithubPat();
+        if (pat.empty()) {
+            Serial.println("[test] err sealed_pat: decrypt failed or empty");
+        } else {
+            Serial.printf("[test] ok sealed_pat: %zu bytes, prefix=%.4s…\n",
+                          pat.size(), pat.c_str());
         }
         return;
     }
