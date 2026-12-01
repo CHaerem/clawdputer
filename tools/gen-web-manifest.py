@@ -65,7 +65,7 @@ def git_sha(repo_root):
             ['git', '-C', repo_root, 'rev-parse', '--short', 'HEAD'],
             stderr=subprocess.DEVNULL,
         ).decode().strip()
-    except Exception:
+    except (subprocess.CalledProcessError, OSError):
         return None
 
 

@@ -251,7 +251,7 @@ void configureClient(WiFiClientSecure& client) {
 #if defined(CLAWD_IDF5_BUILD)
     // Linker-emitted symbols bracketing the cert bundle blob — cppcheck
     // can't tell they alias the same object.
-    // cppcheck-suppress comparePointers
+    // cppcheck-suppress [comparePointers, subtractPointers]
     const size_t bundleLen = (size_t)(kRootCABundleEnd - kRootCABundleStart);
     client.setCACertBundle(kRootCABundleStart, bundleLen);
 #else

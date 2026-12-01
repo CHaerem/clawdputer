@@ -24,9 +24,9 @@ import argparse
 import re
 import sys
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
 
 import serial
 
@@ -41,7 +41,7 @@ BAUD = 115200
 class Device:
     port: str = DEFAULT_PORT
     log: list[str] = field(default_factory=list)
-    _ser: Optional[serial.Serial] = None
+    _ser: serial.Serial | None = None
     _buf: bytes = b""
 
     def open(self) -> None:
@@ -80,7 +80,7 @@ class Device:
                 time.sleep(0.02)
         return new_lines
 
-    def wait_for(self, pattern: str, timeout: float = 30.0) -> Optional[re.Match]:
+    def wait_for(self, pattern: str, timeout: float = 30.0) -> re.Match | None:
         rx = re.compile(pattern)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -256,7 +256,7 @@ def main() -> int:
         except AssertionError as e:
             print(f"{name}: FAIL — {e}")
             failed += 1
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - report any failure and run the next test
             print(f"{name}: ERROR — {type(e).__name__}: {e}")
             failed += 1
     print(f"\n{'all pass' if failed == 0 else f'{failed} test(s) failed'}")
