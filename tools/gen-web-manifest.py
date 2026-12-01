@@ -19,7 +19,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 APP_BLOCK_RE = re.compile(
     r'App\s+\w+_app\s*=\s*\{(?P<body>.*?)\}\s*;',
@@ -65,7 +65,7 @@ def git_sha(repo_root):
             ['git', '-C', repo_root, 'rev-parse', '--short', 'HEAD'],
             stderr=subprocess.DEVNULL,
         ).decode().strip()
-    except Exception:
+    except (subprocess.CalledProcessError, OSError):
         return None
 
 
@@ -84,7 +84,7 @@ def main():
         sys.exit(1)
 
     manifest = {
-        'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'generated_at': datetime.now(UTC).isoformat(timespec='seconds'),
         'sha': git_sha(repo_root),
         'apps': apps,
     }

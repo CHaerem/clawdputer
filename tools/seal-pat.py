@@ -45,7 +45,7 @@ def main() -> int:
 
     try:
         key = base64.b64decode(key_b64.strip())
-    except Exception as exc:
+    except ValueError as exc:  # binascii.Error subclasses ValueError
         print(f"error: CLAWD_SEAL_KEY is not valid base64: {exc}", file=sys.stderr)
         return 1
     if len(key) != 32:

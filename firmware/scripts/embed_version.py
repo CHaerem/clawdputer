@@ -14,7 +14,7 @@ def git(args: list[str]) -> str:
             ["git", *args],
             stderr=subprocess.DEVNULL,
         ).decode().strip()
-    except Exception:
+    except (subprocess.CalledProcessError, OSError):
         return ""
 
 
